@@ -399,8 +399,8 @@ async def test_three_sessions_at_once(settings, indexer, repo):
     status = await indexer.refresh(repo)
     assert results == [f"{status.files} {status.chunks} False\n".encode()] * 3
     for worker in workers:
-        await worker.communicate()  # they end when their client is gone
-        assert worker.returncode == 0
+        worker.stdin.close()  # they end when their client is gone
+        assert await asyncio.wait_for(worker.wait(), timeout=10) == 0
 
 
 async def test_a_session_killed_halfway_leaves_a_usable_index(settings, indexer, pool, repo):
