@@ -1,0 +1,332 @@
+"""Embedding providers behind one HTTP client, and a cache of vectors already paid for."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import random
+import re
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import asyncpg
+import httpx2
+import numpy as np
+from numpy.typing import NDArray
+
+from .config import CocodeError, Settings
+
+Vector = NDArray[np.float32]
+
+_ATTEMPTS = 6
+_RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+_MAX_CONCURRENT = 4
+
+
+@dataclass(frozen=True)
+class Provider:
+    """How one company's embedding API is called."""
+
+    label: str
+    key_names: tuple[str, ...]
+    model: str
+    dimensions: int
+    url: str
+    header: str
+    body: Callable[[str, int, list[str], bool], dict[str, Any]]
+    vectors: Callable[[dict[str, Any]], list[list[float]]]
+    max_items: int  # per request
+    max_chars: int  # per request, a cautious stand-in for the token limit
+    document: str = "{title}\n{text}"
+    query: str = "{text}"
+
+
+def _google_body(model: str, dimensions: int, texts: list[str], _query: bool) -> dict[str, Any]:
+    # One request per text: several texts in one request come back as a single merged vector.
+    return {
+        "requests": [
+            {
+                "model": f"models/{model}",
+                "content": {"parts": [{"text": text}]},
+                "outputDimensionality": dimensions,
+            }
+            for text in texts
+        ]
+    }
+
+
+def _cohere_body(model: str, dimensions: int, texts: list[str], query: bool) -> dict[str, Any]:
+    return {
+        "model": model,
+        "texts": texts,
+        "input_type": "search_query" if query else "search_document",
+        "embedding_types": ["float"],
+        "output_dimension": dimensions,
+    }
+
+
+def _by_index(reply: dict[str, Any]) -> list[list[float]]:
+    return [item["embedding"] for item in sorted(reply["data"], key=lambda item: item["index"])]
+
+
+PROVIDERS = {
+    "google": Provider(
+        label="Google",
+        key_names=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+        model="gemini-embedding-2",
+        dimensions=768,
+        url="https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents",
+        header="x-goog-api-key",
+        body=_google_body,
+        vectors=lambda reply: [item["values"] for item in reply["embeddings"]],
+        max_items=100,
+        max_chars=400_000,
+        document="title: {title} | text: {text}",
+        query="task: code retrieval | query: {text}",
+    ),
+    "mistral": Provider(
+        label="Mistral",
+        key_names=("MISTRAL_API_KEY",),
+        model="codestral-embed",
+        dimensions=1024,
+        url="https://api.mistral.ai/v1/embeddings",
+        header="Authorization",
+        body=lambda model, dimensions, texts, _query: {
+            "model": model,
+            "input": texts,
+            "output_dimension": dimensions,
+        },
+        vectors=_by_index,
+        max_items=128,
+        max_chars=40_000,
+    ),
+    "openai": Provider(
+        label="OpenAI",
+        key_names=("OPENAI_API_KEY",),
+        model="text-embedding-3-large",
+        dimensions=1024,
+        url="https://api.openai.com/v1/embeddings",
+        header="Authorization",
+        body=lambda model, dimensions, texts, _query: {
+            "model": model,
+            "input": texts,
+            "dimensions": dimensions,
+        },
+        vectors=_by_index,
+        max_items=256,
+        max_chars=600_000,
+    ),
+    "cohere": Provider(
+        label="Cohere",
+        key_names=("COHERE_API_KEY",),
+        model="embed-v5.0-pro",
+        dimensions=1024,
+        url="https://api.cohere.com/v2/embed",
+        header="Authorization",
+        body=_cohere_body,
+        vectors=lambda reply: reply["embeddings"]["float"],
+        max_items=96,
+        max_chars=300_000,
+    ),
+}
+
+
+class Embedder:
+    """Turns text into vectors with one provider and one model.
+
+    It never falls back to another provider: vectors from different models cannot be compared,
+    and a silent switch would return confident nonsense.
+    """
+
+    def __init__(
+        self,
+        provider: Provider,
+        key: str,
+        model: str = "",
+        dimensions: int = 0,
+        client: httpx2.AsyncClient | None = None,
+    ) -> None:
+        self._provider = provider
+        self._model = model or provider.model
+        self.dimensions = dimensions or provider.dimensions
+        self.identity = f"{provider.label}:{self._model}:{self.dimensions}".lower()
+        self._headers = {
+            provider.header: f"Bearer {key}" if provider.header == "Authorization" else key
+        }
+        self._client = client or httpx2.AsyncClient(timeout=60)
+        self._slots = asyncio.Semaphore(_MAX_CONCURRENT)
+        self._queries: OrderedDict[str, Vector] = OrderedDict()
+        # Set by the first error that would repeat for every request, such as a rejected key.
+        # Later calls fail at once instead of trying again for each remaining file.
+        self.failure: CocodeError | None = None
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Embedder:
+        provider = PROVIDERS.get(settings.embedding_provider)
+        if provider is None:
+            raise CocodeError(
+                f"EMBEDDING_PROVIDER is {settings.embedding_provider!r}, which is not supported. "
+                f"Use one of: {', '.join(PROVIDERS)}."
+            )
+        key = next((value for name in provider.key_names if (value := os.environ.get(name))), "")
+        if not key:
+            raise CocodeError(
+                f"No API key for {provider.label}. Set {' or '.join(provider.key_names)}, "
+                "or choose another EMBEDDING_PROVIDER."
+            )
+        return cls(provider, key, settings.embedding_model, settings.embedding_dimensions)
+
+    def document(self, title: str, text: str) -> str:
+        """The exact text sent for a piece of code."""
+        return self._provider.document.format(title=title, text=text)
+
+    async def documents(self, texts: Sequence[str]) -> Vector:
+        """Embed texts made by document(). Returns one row per text, in order."""
+        batches = list(self._batches(texts))
+        rows = await asyncio.gather(*(self._send(batch, query=False) for batch in batches))
+        return np.concatenate(rows) if rows else np.empty((0, self.dimensions), np.float32)
+
+    async def query(self, text: str) -> Vector:
+        """Embed a question. Recent questions are remembered."""
+        if text in self._queries:
+            self._queries.move_to_end(text)
+            return self._queries[text]
+        (vector,) = await self._send([self._provider.query.format(text=text)], query=True)
+        self._queries[text] = vector
+        if len(self._queries) > 256:
+            self._queries.popitem(last=False)
+        return vector
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _batches(self, texts: Sequence[str]) -> Iterator[list[str]]:
+        batch: list[str] = []
+        size = 0
+        for text in texts:
+            full = len(batch) == self._provider.max_items
+            if batch and (full or size + len(text) > self._provider.max_chars):
+                yield batch
+                batch, size = [], 0
+            batch.append(text)
+            size += len(text)
+        if batch:
+            yield batch
+
+    async def _send(self, texts: list[str], *, query: bool) -> Vector:
+        if self.failure and not query:
+            raise self.failure
+        body = self._provider.body(self._model, self.dimensions, texts, query)
+        async with self._slots:
+            reply = await self._post(body)
+        if reply.status_code in {400, 413} and len(texts) > 1 and not _is_key_error(reply):
+            # One bad text or a batch over the token limit: halve it to find or avoid the problem
+            middle = len(texts) // 2
+            halves = [
+                await self._send(half, query=query) for half in (texts[:middle], texts[middle:])
+            ]
+            return np.concatenate(halves)
+        if reply.status_code != 200:
+            raise self._error(reply)
+        vectors = np.asarray(self._provider.vectors(reply.json()), dtype=np.float32)
+        if vectors.shape != (len(texts), self.dimensions):
+            raise CocodeError(
+                f"{self._provider.label} returned vectors of shape {vectors.shape} for "
+                f"{len(texts)} texts of {self.dimensions} dimensions. Check EMBEDDING_MODEL and "
+                "EMBEDDING_DIMENSIONS."
+            )
+        return vectors
+
+    async def _post(self, body: dict[str, Any]) -> httpx2.Response:
+        url = self._provider.url.format(model=self._model)
+        for attempt in range(1, _ATTEMPTS + 1):
+            last = attempt == _ATTEMPTS
+            try:
+                reply = await self._client.post(url, headers=self._headers, json=body)
+            except httpx2.TransportError as error:
+                if last:
+                    self.failure = CocodeError(
+                        f"Could not reach {self._provider.label} ({type(error).__name__}). "
+                        "Check the network connection."
+                    )
+                    raise self.failure from error
+                wait = 0.0
+            else:
+                if last or reply.status_code not in _RETRY_STATUS:
+                    return reply
+                wait = _requested_wait(reply)
+            await asyncio.sleep(min(60, wait or 2 ** (attempt - 1)) + random.random() / 2)
+        raise AssertionError("unreachable")
+
+    def _error(self, reply: httpx2.Response) -> CocodeError:
+        label = self._provider.label
+        names = " or ".join(self._provider.key_names)
+        message = re.sub(r"\s+", " ", reply.text)[:300]
+        if _is_key_error(reply):
+            self.failure = CocodeError(f"{label} rejected the API key. Check {names}.")
+        elif reply.status_code == 429:
+            self.failure = CocodeError(
+                f"{label}'s rate limit or quota was reached. Files indexed so far are kept, so "
+                f"asking again later continues from there. {message}"
+            )
+        elif reply.status_code == 404:
+            self.failure = CocodeError(f"{label} has no model called {self._model!r}.")
+        else:
+            return CocodeError(f"{label} returned an error ({reply.status_code}): {message}")
+        return self.failure
+
+
+def _is_key_error(reply: httpx2.Response) -> bool:
+    # Google reports a bad key as a plain 400
+    return reply.status_code in {401, 403} or "API_KEY_INVALID" in reply.text
+
+
+def _requested_wait(reply: httpx2.Response) -> float:
+    """Seconds the provider asks us to wait, or 0."""
+    header = reply.headers.get("retry-after", "")
+    if re.fullmatch(r"\d+(\.\d+)?", header):
+        return float(header)
+    delay = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', reply.text)  # Google
+    return float(delay[1]) if delay else 0.0
+
+
+class VectorCache:
+    """Vectors by model and text, shared by every index.
+
+    Switching branches, adding a worktree or rebuilding an index asks for text that was embedded
+    before. Those vectors come from here instead of the provider.
+    """
+
+    def __init__(self, pool: asyncpg.Pool, embedder: Embedder) -> None:
+        self._pool = pool
+        self._embedder = embedder
+
+    def _key(self, text: str) -> bytes:
+        return hashlib.sha256(f"{self._embedder.identity}\0{text}".encode()).digest()
+
+    async def documents(self, texts: Sequence[str]) -> list[Vector]:
+        wanted = {self._key(text): text for text in texts}
+        rows = await self._pool.fetch(
+            """
+            UPDATE cocode.embedding_cache SET used_on = current_date
+            WHERE key = ANY($1::bytea[]) RETURNING key, embedding
+            """,
+            list(wanted),
+        )
+        found = {bytes(row["key"]): row["embedding"].to_numpy().astype(np.float32) for row in rows}
+        missing = [key for key in wanted if key not in found]
+        if missing:
+            vectors = await self._embedder.documents([wanted[key] for key in missing])
+            fresh = list(zip(missing, vectors, strict=True))
+            await self._pool.executemany(
+                """
+                INSERT INTO cocode.embedding_cache (key, embedding) VALUES ($1, $2)
+                ON CONFLICT (key) DO NOTHING
+                """,
+                fresh,
+            )
+            found.update(fresh)
+        return [found[self._key(text)] for text in texts]

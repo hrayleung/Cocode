@@ -1,0 +1,185 @@
+"""The embedding client: one vector per text, no silent fallback, clear errors."""
+
+import asyncio
+import json
+
+import httpx2
+import numpy as np
+import pytest
+
+from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.embeddings import PROVIDERS, Embedder, VectorCache
+
+KEYS = ("GOOGLE_API_KEY", "GEMINI_API_KEY", "MISTRAL_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY")
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    """Record waits between attempts instead of sitting through them."""
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("cocode_mcp.embeddings.asyncio.sleep", sleep)
+    return waits
+
+
+def client_for(handler):
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+
+def google(handler, dimensions=4):
+    return Embedder(
+        PROVIDERS["google"], "secret", dimensions=dimensions, client=client_for(handler)
+    )
+
+
+def google_reply(request: httpx2.Request) -> httpx2.Response:
+    """One vector per request entry, as the real endpoint does. Its first number is the length."""
+    items = json.loads(request.content)["requests"]
+    texts = [item["content"]["parts"][0]["text"] for item in items]
+    size = items[0]["outputDimensionality"]
+    return httpx2.Response(
+        200, json={"embeddings": [{"values": [len(t)] + [0] * (size - 1)} for t in texts]}
+    )
+
+
+async def test_every_text_gets_its_own_vector_in_order():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content)["requests"])
+        return google_reply(request)
+
+    texts = ["x" * n for n in range(1, 251)]
+    vectors = await google(handler).documents(texts)
+    assert vectors[:, 0].tolist() == list(range(1, 251))
+    assert sorted(len(batch) for batch in seen) == [50, 100, 100]  # Google allows 100 per batch
+    assert all(len(item["content"]["parts"]) == 1 for batch in seen for item in batch)
+
+
+async def test_a_merged_vector_is_rejected():
+    """What Google returns when several texts are sent the obvious way."""
+    embedder = google(
+        lambda _request: httpx2.Response(200, json={"embeddings": [{"values": [1, 0, 0, 0]}]})
+    )
+    with pytest.raises(CocodeError, match="for 2 texts"):
+        await embedder.documents(["a", "b"])
+
+
+async def test_google_prompts():
+    seen = []
+
+    def handler(request):
+        seen.extend(
+            i["content"]["parts"][0]["text"] for i in json.loads(request.content)["requests"]
+        )
+        return google_reply(request)
+
+    embedder = google(handler)
+    await embedder.documents([embedder.document("a.py > run", "def run(): {}")])
+    await embedder.query("how does it run?")
+    await embedder.query("how does it run?")  # remembered
+    assert seen == [
+        "title: a.py > run | text: def run(): {}",
+        "task: code retrieval | query: how does it run?",
+    ]
+
+
+@pytest.mark.parametrize("name", ["mistral", "openai", "cohere"])
+async def test_other_providers(name):
+    def handler(request):
+        body = json.loads(request.content)
+        assert request.headers["authorization"] == "Bearer secret"
+        texts = body.get("input") or body["texts"]
+        rows = [[len(text), 0.0] for text in texts]
+        if name == "cohere":
+            assert body["input_type"] in {"search_document", "search_query"}
+            return httpx2.Response(200, json={"embeddings": {"float": rows}})
+        data = [{"index": i, "embedding": row} for i, row in enumerate(rows)]
+        return httpx2.Response(200, json={"data": data[::-1]})  # order is not guaranteed
+
+    embedder = Embedder(PROVIDERS[name], "secret", dimensions=2, client=client_for(handler))
+    assert (await embedder.documents(["a", "bbb"]))[:, 0].tolist() == [1, 3]
+    assert (await embedder.query("cc"))[0] == 2
+
+
+async def test_temporary_errors_are_retried(no_waiting):
+    replies = [
+        httpx2.Response(503),
+        httpx2.Response(429, headers={"retry-after": "7"}),
+        httpx2.Response(429, json={"error": {"details": [{"retryDelay": "23s"}]}}),
+    ]
+
+    def handler(request):
+        return replies.pop(0) if replies else google_reply(request)
+
+    await google(handler).documents(["a"])
+    assert [int(wait) for wait in no_waiting] == [1, 7, 23]
+
+
+async def test_one_bad_text_does_not_fail_its_neighbours():
+    def handler(request):
+        texts = [i["content"]["parts"][0]["text"] for i in json.loads(request.content)["requests"]]
+        if any(len(text) > 50 for text in texts) and len(texts) > 1:
+            return httpx2.Response(400, text="input too long")
+        return google_reply(request)
+
+    vectors = await google(handler).documents(["a", "b" * 60, "cc", "ddd"])
+    assert vectors[:, 0].tolist() == [1, 60, 2, 3]
+
+
+async def test_a_rejected_key_stops_everything_at_once():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx2.Response(400, json={"error": {"details": [{"reason": "API_KEY_INVALID"}]}})
+
+    embedder = google(handler)
+    for _ in range(5):
+        with pytest.raises(CocodeError, match="Google rejected the API key. Check GOOGLE_API_KEY"):
+            await embedder.documents(["a", "b"])
+    assert len(calls) == 1
+
+
+async def test_an_outage_never_switches_provider():
+    """0.1 fell back to OpenAI after one timeout, then compared vectors of different models."""
+    hosts = set()
+
+    def handler(request):
+        hosts.add(request.url.host)
+        raise httpx2.ConnectTimeout("no route")
+
+    with pytest.raises(CocodeError, match="Could not reach Google"):
+        await google(handler).query("anything")
+    assert hosts == {"generativelanguage.googleapis.com"}
+
+
+def test_configuration_errors(monkeypatch):
+    for key in KEYS:
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(CocodeError, match="Set GOOGLE_API_KEY or GEMINI_API_KEY"):
+        Embedder.from_settings(Settings())
+    with pytest.raises(CocodeError, match="'jina', which is not supported. Use one of: google"):
+        Embedder.from_settings(Settings(embedding_provider="jina"))
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    assert Embedder.from_settings(Settings()).identity == "google:gemini-embedding-2:768"
+
+
+async def test_cache_returns_the_same_vectors(pool, embedder):
+    cache = VectorCache(pool, embedder)
+    texts = ["def a(): pass", "def b(): pass", "def a(): pass"]
+    first = await cache.documents(texts)
+    assert embedder.sent == ["def a(): pass", "def b(): pass"]  # the repeat is sent once
+    second = await cache.documents([*texts, "def c(): pass"])
+    assert embedder.sent[2:] == ["def c(): pass"]
+    np.testing.assert_allclose(np.array(first), np.array(second[:3]), atol=1e-3)
+
+
+async def test_cache_with_simultaneous_requests(pool, embedder):
+    cache = VectorCache(pool, embedder)
+    results = await asyncio.gather(*(cache.documents(["same text"]) for _ in range(8)))
+    assert len(results) == 8
+    assert await pool.fetchval("SELECT count(*) FROM cocode.embedding_cache") == 1
