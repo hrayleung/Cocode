@@ -10,29 +10,24 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib import import_module
 
-import tree_sitter_c
-import tree_sitter_cpp
-import tree_sitter_go
-import tree_sitter_javascript
-import tree_sitter_python
-import tree_sitter_rust
-import tree_sitter_typescript
-from tree_sitter import Language, Node, Parser, Query, QueryCursor, Tree
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 from .files import categorize_file
 
 MAX_SIGNATURE = 300
 
+# Language -> module with its grammar, and function that returns it. Loaded when they are needed.
 _GRAMMARS = {
-    "python": tree_sitter_python.language,
-    "go": tree_sitter_go.language,
-    "rust": tree_sitter_rust.language,
-    "c": tree_sitter_c.language,
-    "cpp": tree_sitter_cpp.language,
-    "javascript": tree_sitter_javascript.language,
-    "typescript": tree_sitter_typescript.language_typescript,
-    "tsx": tree_sitter_typescript.language_tsx,
+    "python": ("tree_sitter_python", "language"),
+    "go": ("tree_sitter_go", "language"),
+    "rust": ("tree_sitter_rust", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
 }
 
 # Syntax node -> kind of symbol.
@@ -148,47 +143,41 @@ class Symbol:
 
 @lru_cache
 def _language(name: str) -> Language:
-    return Language(_GRAMMARS[name]())
+    module, function = _GRAMMARS[name]
+    return Language(getattr(import_module(module), function)())
 
 
 @lru_cache
-def _query(name: str, source: str) -> Query:
-    return Query(_language(name), source)
+def _query(name: str) -> Query:
+    """Finds definitions and imports in one pass."""
+    return Query(_language(name), f"{_DEFINITIONS[name]}\n{_IMPORTS[name]}")
 
 
-@lru_cache(maxsize=2)  # symbols and imports are read one after the other from the same file
-def _tree(code: str, language: str) -> Tree:
-    return Parser(_language(language)).parse(code.encode("utf-8", "replace"))
-
-
-def _find(code: str, language: str, source: str, capture: str) -> list[Node]:
-    captures = QueryCursor(_query(language, source)).captures(_tree(code, language).root_node)
-    return sorted(captures.get(capture, []), key=lambda node: node.start_byte)
+def read_code(content: str, language: str, filename: str) -> tuple[list[Symbol], list[str]]:
+    """Every function, class, method and type in a file, in source order, and what it imports."""
+    if language == "c" and filename.lower().endswith(".h"):
+        language = "cpp"  # may be either, and C++ includes C
+    if language not in _GRAMMARS or not content.strip():
+        return [], []
+    tree = Parser(_language(language)).parse(content.encode("utf-8", "replace"))
+    found = {
+        name: sorted(nodes, key=lambda node: node.start_byte)
+        for name, nodes in QueryCursor(_query(language)).captures(tree.root_node).items()
+    }
+    return _symbols(found.get("def", []), language, filename), _imports(found, language)
 
 
 def _text(node: Node | None) -> str:
     return node.text.decode("utf-8", "replace").strip() if node and node.text else ""
 
 
-def is_language_supported(language: str) -> bool:
-    """Whether files in this language are parsed into symbols."""
-    return language in _GRAMMARS
-
-
 # --- Symbols ----------------------------------------------------------------------------------
 
 
-def extract_symbols(content: str, language: str, filename: str) -> list[Symbol]:
-    """Return every function, class, method and type in a file, in source order."""
-    if language == "typescript" and filename.lower().endswith(".tsx"):
-        language = "tsx"
-    if language == "c" and filename.lower().endswith(".h"):
-        language = "cpp"  # may be either, and C++ includes C
-    if language not in _GRAMMARS or not content.strip():
-        return []
+def _symbols(definitions: list[Node], language: str, filename: str) -> list[Symbol]:
     in_test_file = categorize_file(filename) == "test"
     symbols = []
-    for node in _find(content, language, _DEFINITIONS[language], "def"):
+    for node in definitions:
         name = _name(node)
         if not name:
             continue
@@ -390,23 +379,18 @@ def _is_test(node: Node, name: str, language: str) -> bool:
 # --- Imports ----------------------------------------------------------------------------------
 
 
-def extract_imports_ast(content: str, language: str) -> list[str]:
-    """Return what a file imports, without duplicates.
+def _imports(found: dict[str, list[Node]], language: str) -> list[str]:
+    """The names of what a file imports, without duplicates.
 
     Python's ``from a import b`` gives both ``a`` and ``a.b``, because ``b`` may be a module.
     Rust paths inside the crate are kept whole; for other crates only the crate name matters.
     """
-    if language not in _GRAMMARS or not content.strip():
-        return []
-    if language == "python":
-        read = _python_imports
-    elif language == "rust":
-        read = _rust_imports
+    if language in {"python", "rust"}:
+        read = _python_imports if language == "python" else _rust_imports
+        names = [name for node in found.get("statement", []) for name in read(node)]
     else:
-        nodes = _find(content, language, _IMPORTS[language], "path")
-        return list(dict.fromkeys(_text(node).strip("\"'`<>") for node in nodes))
-    statements = _find(content, language, _IMPORTS[language], "statement")
-    return list(dict.fromkeys(name for node in statements for name in read(node) if name))
+        names = [_text(node).strip("\"'`<>") for node in found.get("path", [])]
+    return list(dict.fromkeys(filter(None, names)))
 
 
 def _python_imports(node: Node) -> Iterator[str]:

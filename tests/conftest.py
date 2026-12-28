@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -10,11 +11,11 @@ import tempfile
 from pathlib import Path
 
 import asyncpg
-import numpy as np
 import pytest
 
 from cocode_mcp import db
 from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.db import halfvec
 from cocode_mcp.embeddings import LastingError
 from cocode_mcp.indexing import Indexer
 
@@ -102,7 +103,7 @@ class FakeEmbedder:
         if self.refuse and any(self.refuse in text for text in texts):
             raise CocodeError("the fake provider refuses a text")
         self.sent += texts
-        return np.array([self._vector(text) for text in texts], dtype=np.float32)
+        return [self._vector(text) for text in texts]
 
     async def query(self, text):
         if self.offline:
@@ -113,10 +114,11 @@ class FakeEmbedder:
         pass
 
     def _vector(self, text: str):
-        vector = np.full(self.dimensions, 1e-3, dtype=np.float32)
+        numbers = [1e-3] * self.dimensions
         for word in re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", text).lower()):
-            vector[int(hashlib.md5(word.encode()).hexdigest(), 16) % self.dimensions] += 1
-        return vector / np.linalg.norm(vector)
+            numbers[int(hashlib.md5(word.encode()).hexdigest(), 16) % self.dimensions] += 1
+        length = math.hypot(*numbers)
+        return halfvec([number / length for number in numbers])
 
 
 @pytest.fixture

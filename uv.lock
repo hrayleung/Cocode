@@ -229,13 +229,10 @@ version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },
-    { name = "cocoindex", extra = ["postgres"] },
+    { name = "cocoindex" },
     { name = "httpx2" },
     { name = "mcp" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pathspec" },
-    { name = "pgvector" },
     { name = "python-dotenv" },
     { name = "tree-sitter" },
     { name = "tree-sitter-c" },
@@ -257,12 +254,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "asyncpg", specifier = ">=0.31,<1" },
-    { name = "cocoindex", extras = ["postgres"], specifier = ">=1.4.1,<1.5" },
+    { name = "cocoindex", specifier = ">=1.4.1,<1.5" },
     { name = "httpx2", specifier = ">=2.10,<3" },
     { name = "mcp", specifier = ">=2.4,<3" },
-    { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pathspec", specifier = ">=1.1,<2" },
-    { name = "pgvector", specifier = ">=0.5,<1" },
     { name = "python-dotenv", specifier = ">=1.1,<2" },
     { name = "tree-sitter", specifier = ">=0.25,<0.28" },
     { name = "tree-sitter-c", specifier = ">=0.24,<0.25" },
@@ -307,11 +302,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/c9/0a/83df148a9a40ba449b8d5847e957261cb2b8fb4c027117db7991f0c3cfe0/cocoindex-1.4.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:50c91e561fd73ab0ccf93645ad60a4525259afb735b40f76db33a65d74f312a8", size = 10077183 },
     { url = "https://files.pythonhosted.org/packages/52/3e/50a8b2e401bdc1bf3fcf7aa8c822a25f2fd5373dfd03385885e0f5a2bdba/cocoindex-1.4.1-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:9a03812929d88ce1f70a5dddc115713abcaf38ce42c75b51d514b96607815356", size = 10348206 },
     { url = "https://files.pythonhosted.org/packages/e0/1b/920a340c6f228a1bf35d575d1a70d1a8d3d1fd4d30fac6a96455dff90d5c/cocoindex-1.4.1-cp314-cp314t-win_amd64.whl", hash = "sha256:ce7a3bc0c76931803b8e447c2214d8d6cdb8fa6843fcb853d63043baa196e046", size = 10709066 },
-]
-
-[package.optional-dependencies]
-postgres = [
-    { name = "asyncpg" },
 ]
 
 [[package]]
@@ -821,15 +811,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/5a/82/42f767fc1c1143d6fd36efb827202a2d997a375e160a71eb2888a925aac1/pathspec-1.1.1.tar.gz", hash = "sha256:17db5ecd524104a120e173814c90367a96a98d07c45b2e10c2f3919fff91bf5a", size = 135180 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl", hash = "sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189", size = 57328 },
-]
-
-[[package]]
-name = "pgvector"
-version = "0.5.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f8/23/96aa38899fbf8e103766db608d6e42acac269a96e08f3003fe9da3396fed/pgvector-0.5.1.tar.gz", hash = "sha256:94998a54b801b1075d623b8fa677fcb8210a7977b88f8e2203ab115c155af2e4", size = 35714 }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/8d/a9c2a531da0ebb54b4a7174450e8534a39db112a141ae3a437de28420111/pgvector-0.5.1-py3-none-any.whl", hash = "sha256:ec5bcd5ffaefe6ecb2dcc9564ca921d284564b969183bc837a144604773af8ea", size = 31056 },
 ]
 
 [[package]]

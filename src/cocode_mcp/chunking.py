@@ -15,18 +15,15 @@ from pathlib import PurePath
 from cocoindex.ops.text import RecursiveSplitter
 
 from .files import AST_LANGUAGES, LANGUAGES
-from .parsing import Symbol, extract_symbols
-
-# Part of every index's identity. Raise it when a change here or in parsing.py should rebuild
-# existing indexes; unchanged pieces come from the vector cache, so rebuilding is cheap.
-CHUNKING_VERSION = 1
+from .parsing import Symbol, read_code
 
 _CONTAINERS = {"class", "interface", "enum", "type"}
 _MIN_RUN = 40  # smaller scraps of module-level code are gathered into one chunk
 _MIN_SECTION = 400  # shorter documentation sections are joined with the next one
 
 # Images, fonts and the like, written into the source as text. Nobody searches for their content
-_BLOB = re.compile(r"[\w+/=\\.,:%#-]{400,}", re.ASCII)
+_BLOB_SIZE = 400
+_BLOB = re.compile(rf"[\w+/=\\.,:%#-]{{{_BLOB_SIZE},}}", re.ASCII)
 
 # Only used for plain text. Its grammars for programming languages run native code that can end the
 # whole process, as some Ruby files showed, and the results are not better with them
@@ -69,19 +66,23 @@ class _Draft:
     is_test: bool = False
 
 
-def chunk_file(path: str, text: str, max_chars: int) -> list[Chunk]:
-    """Split one file. No piece is longer than max_chars."""
+def chunk_file(path: str, text: str, max_chars: int) -> tuple[list[Chunk], list[str]]:
+    """The pieces of a file, none longer than max_chars, and the names of what it imports."""
     suffix = PurePath(path).suffix.lower()
     language = LANGUAGES[suffix]
-    text = _BLOB.sub(lambda blob: f"{blob[0][:60]}...", text)
+    imports: list[str] = []
     lines = text.split("\n")
+    if len(max(lines, key=len)) >= _BLOB_SIZE:  # few files have such lines, and searching is slow
+        text = _BLOB.sub(lambda blob: f"{blob[0][:60]}...", text)
+        lines = text.split("\n")
     if suffix in AST_LANGUAGES:
-        drafts: Iterable[_Draft] = _code(lines, extract_symbols(text, language, path), language)
+        symbols, imports = read_code(text, language, path)
+        drafts: Iterable[_Draft] = _code(lines, symbols, language)
     elif language == "markdown":
         drafts = _sections(lines)
     else:
         drafts = [_Draft("text", lines, list(range(1, len(lines) + 1)))]
-    return [chunk for draft in drafts for chunk in _fit(draft, max_chars)]
+    return [chunk for draft in drafts for chunk in _fit(draft, max_chars)], imports
 
 
 def _code(lines: list[str], symbols: list[Symbol], language: str) -> Iterator[_Draft]:

@@ -136,7 +136,7 @@ def create_server(engine: Engine) -> MCPServer:
         """
         ticks = 0
 
-        async def report(_done: int, message: str) -> None:
+        async def report(message: str) -> None:
             nonlocal ticks
             ticks += 1  # progress must grow with every report, even while one file is slow
             await ctx.report_progress(ticks, message=message)

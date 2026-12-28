@@ -2,7 +2,11 @@
 
 import pytest
 
-from cocode_mcp.parsing import Symbol, extract_symbols
+from cocode_mcp.parsing import Symbol, read_code
+
+
+def extract_symbols(code: str, language: str, filename: str) -> list[Symbol]:
+    return read_code(code, language, filename)[0]
 
 
 class TestPythonSymbolExtraction:
@@ -401,7 +405,7 @@ const useAuth = () => ({ user: null });
 const legacy = function () { return 1; };
 const limit = 5;
 """
-        symbols = extract_symbols(code, "typescript", "UserCard.tsx")
+        symbols = extract_symbols(code, "tsx", "UserCard.tsx")
         assert [(s.symbol_name, s.symbol_type) for s in symbols] == [
             ("UserCard", "component"),
             ("useAuth", "hook"),

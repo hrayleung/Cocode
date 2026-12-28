@@ -23,12 +23,10 @@ classifiers = [
 # Upper bounds are deliberate: 0.1.x broke when cocoindex, fastmcp and cohere released new majors.
 dependencies = [
     "asyncpg>=0.31,<1",
-    "cocoindex[postgres]>=1.4.1,<1.5",
+    "cocoindex>=1.4.1,<1.5",
     "httpx2>=2.10,<3",
     "mcp>=2.4,<3",
-    "numpy>=1.26,<3",
     "pathspec>=1.1,<2",
-    "pgvector>=0.5,<1",
     "python-dotenv>=1.1,<2",
     "tree-sitter>=0.25,<0.28",
     "tree-sitter-c>=0.24,<0.25",

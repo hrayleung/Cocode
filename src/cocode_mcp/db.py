@@ -5,13 +5,14 @@ from __future__ import annotations
 import errno
 import hashlib
 import re
+import struct
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import asyncpg
-from pgvector.asyncpg import register_vector
 
 from .config import CocodeError
 
@@ -23,8 +24,9 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE SCHEMA IF NOT EXISTS cocode;
 
 -- One row per index. The fingerprint names the model and format it was built with, and state_id
--- ties it to CocoIndex's records on disk. If either differs, it is rebuilt. Revision 0 means that
--- an update is running or was interrupted. Other revisions are never used twice.
+-- ties it to CocoIndex's records on disk. If either differs, it is rebuilt. The listing stands for
+-- the files that are in it, and is missing if there is more to do. Revision 0 means that an update
+-- is running or was interrupted. Other revisions are never used twice.
 CREATE SEQUENCE IF NOT EXISTS cocode.revisions;
 CREATE TABLE IF NOT EXISTS cocode.indexes (
     schema_name text PRIMARY KEY,
@@ -34,7 +36,8 @@ CREATE TABLE IF NOT EXISTS cocode.indexes (
     revision bigint NOT NULL DEFAULT 0,
     files integer NOT NULL DEFAULT 0,
     chunks integer NOT NULL DEFAULT 0,
-    updated_at timestamptz NOT NULL DEFAULT now()
+    listing bytea,
+    used_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- getUserById_v2 -> get User By Id v 2. Used for both the index and the question.
@@ -51,7 +54,16 @@ CREATE TABLE IF NOT EXISTS cocode.embedding_cache (
     embedding halfvec NOT NULL,
     used_on date NOT NULL DEFAULT current_date
 );
+CREATE INDEX IF NOT EXISTS embedding_cache_used_on ON cocode.embedding_cache (used_on);
 """
+
+
+def halfvec(numbers: Sequence[float]) -> bytes:
+    """A vector as PostgreSQL stores it, with 2 bytes per number.
+
+    As text it would be 10 times as long, and writing that took most of the time of an index.
+    """
+    return struct.pack(f">2H{len(numbers)}e", len(numbers), 0, *numbers)
 
 
 def schema_name(root: Path, computer: str) -> str:
@@ -113,7 +125,9 @@ async def _prepare_connection(connection: asyncpg.Connection) -> None:
         "SELECT nspname FROM pg_extension JOIN pg_namespace ON pg_namespace.oid = extnamespace "
         "WHERE extname = 'vector'"
     )
-    await register_vector(connection, schema=schema)
+    await connection.set_type_codec(  # vectors come from halfvec() above
+        "halfvec", schema=schema, encoder=bytes, decoder=bytes, format="binary"
+    )
 
 
 async def forget_unused_vectors(pool: asyncpg.Pool, days: int = 90) -> None:

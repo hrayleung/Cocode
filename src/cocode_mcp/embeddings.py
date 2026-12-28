@@ -14,12 +14,9 @@ from typing import Any
 
 import asyncpg
 import httpx2
-import numpy as np
-from numpy.typing import NDArray
 
 from .config import CocodeError, Settings, api_key, overruled_key
-
-Vector = NDArray[np.float32]
+from .db import halfvec
 
 # Attempts, seconds per attempt, longest wait in between. Indexing can sit out a rate limit. With a
 # question somebody is waiting, and a search by words is still possible.
@@ -28,6 +25,10 @@ _PATIENCE_QUESTION = (2, 10, 2)
 _ATTEMPTS_OFFLINE = 3
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 _MAX_CONCURRENT = 4
+
+# Seconds to keep an unused connection. A new one costs 0.2 s or more, and an agent usually asks
+# its next question within this time. The library's default is 5
+KEEP_ALIVE = httpx2.Limits(keepalive_expiry=120)
 
 
 @dataclass(frozen=True)
@@ -165,9 +166,9 @@ class Embedder:
             provider.header: f"Bearer {key}" if provider.header == "Authorization" else key
         }
         self._key = key
-        self._client = client or httpx2.AsyncClient()
+        self._client = client or httpx2.AsyncClient(limits=KEEP_ALIVE)
         self._slots = asyncio.Semaphore(_MAX_CONCURRENT)  # for indexing. Questions do not queue
-        self._queries: OrderedDict[str, Vector] = OrderedDict()
+        self._queries: OrderedDict[str, bytes] = OrderedDict()
         # Set while indexing by the first lasting error, so that the remaining files fail at once
         self.failure: CocodeError | None = None
         self.trouble = ""  # why a request is being repeated right now
@@ -213,8 +214,8 @@ class Embedder:
         if batch:
             yield batch
 
-    async def documents(self, batch: Sequence[str]) -> Vector:
-        """Embed one batch of texts made by document(). Returns one row per text, in order.
+    async def documents(self, batch: Sequence[str]) -> list[bytes]:
+        """Embed one batch of texts made by document(). Returns their vectors, in order.
 
         A plain CocodeError means that one of the texts is the problem.
         """
@@ -241,7 +242,7 @@ class Embedder:
             raise self.failure from error
         self._proven = True
 
-    async def query(self, text: str) -> Vector:
+    async def query(self, text: str) -> bytes:
         """Embed a question. Recent questions are remembered."""
         if text in self._queries:
             self._queries.move_to_end(text)
@@ -255,20 +256,21 @@ class Embedder:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _request(self, texts: list[str], *, query: bool) -> Vector:
+    async def _request(self, texts: list[str], *, query: bool) -> list[bytes]:
         body = self._provider.body(self._model, self.dimensions, texts, query)
         async with contextlib.nullcontext() if query else self._slots:
             reply = await self._post(body, _PATIENCE_QUESTION if query else _PATIENCE_INDEXING)
         if reply.status_code != 200:
             raise self._error(reply)
-        vectors = np.asarray(self._provider.vectors(reply.json()), dtype=np.float32)
-        if vectors.shape != (len(texts), self.dimensions):
+        vectors = self._provider.vectors(reply.json())
+        sizes = {len(vector) for vector in vectors}
+        if len(vectors) != len(texts) or sizes != {self.dimensions}:
             raise LastingError(
-                f"{self._provider.label} returned vectors of shape {vectors.shape} for "
-                f"{len(texts)} texts of {self.dimensions} dimensions. Check EMBEDDING_MODEL and "
-                "EMBEDDING_DIMENSIONS."
+                f"{self._provider.label} returned {len(vectors)} vectors of {sizes} numbers for "
+                f"{len(texts)} texts, instead of one of {self.dimensions} for each. Check "
+                "EMBEDDING_MODEL and EMBEDDING_DIMENSIONS."
             )
-        return vectors
+        return [halfvec(vector) for vector in vectors]
 
     async def _post(self, body: dict[str, Any], patience: tuple[int, int, int]) -> httpx2.Response:
         url = self._provider.url.format(model=self._model)
@@ -284,8 +286,10 @@ class Embedder:
                         f"Could not reach {self._provider.label} ({type(error).__name__}). "
                         "Check the network connection."
                     ) from error
-                wait = 0.0
                 self.trouble = f"{self._provider.label} cannot be reached"
+                if attempt == 1:  # often just a connection that was not used for a while
+                    continue
+                wait = 0.0
             else:
                 self.trouble = ""
                 final = attempt == attempts or _is_out_of_credit(reply)
@@ -359,42 +363,45 @@ class VectorCache:
     def _key(self, text: str) -> bytes:
         return hashlib.sha256(f"{self._embedder.identity}\0{text}".encode()).digest()
 
-    async def documents(self, texts: Sequence[str]) -> list[Vector]:
-        wanted = {self._key(text): text for text in texts}
+    async def ensure(self, texts: Sequence[str]) -> list[bytes]:
+        """Make sure that the cache has a vector for every text. Returns their keys."""
+        keys = [self._key(text) for text in texts]
+        missing = dict(zip(keys, texts, strict=True))
         rows = await self._pool.fetch(
-            "SELECT key, embedding FROM cocode.embedding_cache WHERE key = ANY($1::bytea[])",
-            list(wanted),
+            "SELECT key, used_on < current_date AS old FROM cocode.embedding_cache "
+            "WHERE key = ANY($1::bytea[])",
+            list(missing),
         )
-        found = {bytes(row["key"]): row["embedding"].to_numpy().astype(np.float32) for row in rows}
-        # Remember what is still in use. Rows that another session is marking are skipped
-        await self._pool.execute(
-            """
-            UPDATE cocode.embedding_cache SET used_on = current_date WHERE key IN (
-                SELECT key FROM cocode.embedding_cache
-                WHERE key = ANY($1::bytea[]) AND used_on < current_date
-                FOR UPDATE SKIP LOCKED
+        for row in rows:
+            del missing[row["key"]]
+        if old := [row["key"] for row in rows if row["old"]]:
+            # Remember that they are in use. Rows that another session is marking are skipped
+            await self._pool.execute(
+                """
+                UPDATE cocode.embedding_cache SET used_on = current_date WHERE key IN (
+                    SELECT key FROM cocode.embedding_cache WHERE key = ANY($1::bytea[])
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
+                old,
             )
-            """,
-            list(found),
-        )
-        missing = {text: key for key, text in wanted.items() if key not in found}
+        names = {text: key for key, text in missing.items()}
 
         async def fetch(batch: list[str]) -> None:
             vectors = await self._embedder.documents(batch)
-            fresh = {missing[text]: vector for text, vector in zip(batch, vectors, strict=True)}
-            found.update(fresh)
+            fresh = zip((names[text] for text in batch), vectors, strict=True)
             # In sorted order, so that sessions adding the same texts cannot wait for each other
-            await self._pool.executemany(
+            await self._pool.execute(
                 """
-                INSERT INTO cocode.embedding_cache (key, embedding) VALUES ($1, $2)
-                ON CONFLICT (key) DO NOTHING
+                INSERT INTO cocode.embedding_cache (key, embedding)
+                SELECT * FROM unnest($1::bytea[], $2::halfvec[]) ON CONFLICT (key) DO NOTHING
                 """,
-                sorted(fresh.items(), key=lambda item: item[0]),
+                *map(list, zip(*sorted(fresh), strict=True)),
             )
 
         # Let every request finish and keep its vectors, even if another one fails
-        batches = self._embedder.batches(list(missing))
+        batches = self._embedder.batches(list(names))
         results = await asyncio.gather(*map(fetch, batches), return_exceptions=True)
         if error := next((r for r in results if isinstance(r, BaseException)), None):
             raise error
-        return [found[self._key(text)] for text in texts]
+        return keys

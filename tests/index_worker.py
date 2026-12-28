@@ -1,4 +1,7 @@
-"""A session in a process of its own. Brings the index up to date once per line it reads."""
+"""A session in a process of its own. Brings the index up to date once per line it reads.
+
+At the end it tells whether that took CocoIndex.
+"""
 
 import asyncio
 import sys
@@ -22,6 +25,7 @@ async def main(url: str, home: str, repo: str, delay: str) -> None:
         print(status.files, status.chunks, bool(status.note), flush=True)
     await indexer.close()
     await pool.close()
+    print("cocoindex" in sys.modules)
 
 
 if __name__ == "__main__":

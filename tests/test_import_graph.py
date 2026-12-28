@@ -3,7 +3,8 @@
 import pytest
 
 from cocode_mcp.imports import ImportGraph
-from cocode_mcp.parsing import extract_imports_ast
+
+from .test_imports_parsing import extract_imports_ast
 
 FILES = """
 src/a/one.py src/a/two.py src/a/__init__.py src/b/three.py src/b/__init__.py tests/test_one.py

@@ -9,7 +9,8 @@ import pytest
 
 from cocode_mcp.db import schema_name
 from cocode_mcp.files import list_files
-from cocode_mcp.indexing import _computer_id, _parse, _read
+from cocode_mcp.indexing import _computer_id
+from cocode_mcp.pipeline import _load
 
 from .test_indexing import ask_worker, start_worker
 
@@ -82,10 +83,8 @@ async def test_the_index_always_matches_the_files(settings, pool, tmp_path, seed
                 await asked
             reply = await asyncio.wait_for(ask_worker(rng.choice(workers)), timeout=15)
 
-            files = {path: _read(root / path) for path in list_files(root, 500_000)}
-            pieces = [
-                (p, piece) for p, text in files.items() for piece in _parse(p, text, 3_000)[0]
-            ]
+            files = list_files(root, 500_000)
+            pieces = [(p, piece) for p in files for piece in _load(root / p, p, 3_000)[0]]
             rows = await pool.fetch(f"SELECT path, content, start_line, end_line FROM {table}")
             assert sorted(map(tuple, rows)) == sorted(
                 (path, piece.content, piece.start_line, piece.end_line) for path, piece in pieces

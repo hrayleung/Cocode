@@ -7,13 +7,16 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePath
-
-from pathspec import GitIgnoreSpec
+from typing import TYPE_CHECKING
 
 from .config import CocodeError
+
+if TYPE_CHECKING:
+    from pathspec import GitIgnoreSpec
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,8 @@ _UNLESS_TRACKED = frozenset(
     }
 )
 _GENERATED = (".min.js", "pnpm-lock.yaml")
+
+_ME = os.getuid() if sys.platform != "win32" else -1
 
 # Would make Git look at another repository than the one it is asked about
 _GIT_OVERRIDES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"}
@@ -144,12 +149,14 @@ def list_files(root: Path, max_bytes: int) -> dict[str, Stamp]:
             continue
         try:
             path.encode()  # PostgreSQL cannot store names that are not valid text
-            status = os.lstat(root / path)
+            status = os.lstat(f"{root}/{path}")
         except (OSError, UnicodeEncodeError):  # OSError: tracked by Git, but deleted
             continue
-        plain = stat.S_ISREG(status.st_mode) and status.st_size <= max_bytes
-        if plain and os.access(root / path, os.R_OK):
-            found[path] = (status.st_mtime_ns, status.st_ctime_ns, status.st_size)
+        if stat.S_ISREG(status.st_mode) and status.st_size <= max_bytes:
+            # Asking the system about every file would take longer than all the rest
+            mine = status.st_uid == _ME and status.st_mode & stat.S_IRUSR
+            if mine or os.access(f"{root}/{path}", os.R_OK):
+                found[path] = (status.st_mtime_ns, status.st_ctime_ns, status.st_size)
     return found
 
 
@@ -235,7 +242,7 @@ def _plain_files(root: Path) -> Iterator[tuple[str, bool]]:
                 entries = list(found)
             if any(entry.name == ".gitignore" for entry in entries):
                 text = (root / folder / ".gitignore").read_text("utf-8-sig", errors="replace")
-                rules[folder] = GitIgnoreSpec.from_lines(filter(_is_rule, text.splitlines()))
+                rules[folder] = _ignore_rules(text)
         except OSError:
             continue
         for entry in entries:
@@ -251,10 +258,15 @@ def _plain_files(root: Path) -> Iterator[tuple[str, bool]]:
                 yield path, False
 
 
-def _is_rule(line: str) -> bool:
-    """Git skips lines that make no sense, such as a lone '!'."""
-    try:
-        GitIgnoreSpec.from_lines([line])
-    except ValueError:
-        return False
-    return True
+def _ignore_rules(text: str) -> GitIgnoreSpec:
+    from pathspec import GitIgnoreSpec  # takes 2 MB, and most projects use Git
+
+    def is_rule(line: str) -> bool:
+        """Git skips lines that make no sense, such as a lone '!'."""
+        try:
+            GitIgnoreSpec.from_lines([line])
+        except ValueError:
+            return False
+        return True
+
+    return GitIgnoreSpec.from_lines(filter(is_rule, text.splitlines()))

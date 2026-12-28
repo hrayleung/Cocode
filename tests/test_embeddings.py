@@ -2,9 +2,9 @@
 
 import asyncio
 import json
+import struct
 
 import httpx2
-import numpy as np
 import pytest
 
 from cocode_mcp.config import CocodeError, Settings
@@ -45,6 +45,12 @@ def google_reply(request: httpx2.Request) -> httpx2.Response:
     )
 
 
+def numbers(vector: bytes) -> tuple[float, ...]:
+    """What a vector looks like before it is packed for PostgreSQL."""
+    size, _ = struct.unpack_from(">2H", vector)
+    return struct.unpack_from(f">{size}e", vector, 4)
+
+
 async def test_every_text_gets_its_own_vector_in_order():
     seen = []
 
@@ -55,8 +61,8 @@ async def test_every_text_gets_its_own_vector_in_order():
     embedder = google(handler)
     batches = list(embedder.batches(["x" * n for n in range(1, 251)]))
     assert [len(batch) for batch in batches] == [100, 100, 50]  # Google allows 100 per batch
-    vectors = [await embedder.documents(batch) for batch in batches]
-    assert np.concatenate(vectors)[:, 0].tolist() == list(range(1, 251))
+    vectors = [vector for batch in batches for vector in await embedder.documents(batch)]
+    assert [numbers(vector)[0] for vector in vectors] == list(range(1, 251))
     assert all(len(item["content"]["parts"]) == 1 for batch in seen for item in batch)
 
 
@@ -102,8 +108,8 @@ async def test_other_providers(name):
         return httpx2.Response(200, json={"data": data[::-1]})  # order is not guaranteed
 
     embedder = Embedder(PROVIDERS[name], "secret", dimensions=2, client=client_for(handler))
-    assert (await embedder.documents(["a", "bbb"]))[:, 0].tolist() == [1, 3]
-    assert (await embedder.query("cc"))[0] == 2
+    assert [numbers(v)[0] for v in await embedder.documents(["a", "bbb"])] == [1, 3]
+    assert numbers(await embedder.query("cc"))[0] == 2
 
 
 async def test_temporary_errors_are_retried(no_waiting):
@@ -241,7 +247,20 @@ async def test_a_failed_question_does_not_stop_an_index_in_progress():
     embedder = google(lambda request: replies.pop() if replies else google_reply(request))
     with pytest.raises(CocodeError, match="rate limit"):
         await embedder.query("anything")
-    assert (await embedder.documents(["abc"]))[0][0] == 3
+    assert numbers((await embedder.documents(["abc"]))[0])[0] == 3
+
+
+async def test_a_connection_that_went_stale_costs_no_wait(no_waiting):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx2.ReadError("connection reset by peer")
+        return google_reply(request)
+
+    assert numbers(await google(handler).query("anything"))
+    assert len(calls) == 2 and no_waiting == []
 
 
 async def test_an_outage_never_switches_provider():
@@ -268,19 +287,24 @@ def test_configuration_errors(monkeypatch):
     assert Embedder.from_settings(Settings()).identity == "google:gemini-embedding-2:768"
 
 
-async def test_cache_returns_the_same_vectors(pool, embedder):
+async def test_every_text_is_sent_once(pool, embedder):
     cache = VectorCache(pool, embedder)
     texts = ["def a(): pass", "def b(): pass", "def a(): pass"]
-    first = await cache.documents(texts)
-    assert embedder.sent == ["def a(): pass", "def b(): pass"]  # the repeat is sent once
-    second = await cache.documents([*texts, "def c(): pass"])
+    first = await cache.ensure(texts)
+    assert embedder.sent == ["def a(): pass", "def b(): pass"]
+    second = await cache.ensure([*texts, "def c(): pass"])
     assert embedder.sent[2:] == ["def c(): pass"]
-    np.testing.assert_allclose(np.array(first), np.array(second[:3]), atol=1e-3)
+    assert second[:3] == first and len(set(second)) == 3
+    for text, key in zip([*texts, "def c(): pass"], second, strict=True):
+        stored = await pool.fetchval(
+            "SELECT embedding FROM cocode.embedding_cache WHERE key = $1", key
+        )
+        assert stored == await embedder.query(text)
 
 
 async def test_cache_with_simultaneous_requests(pool, embedder):
     cache = VectorCache(pool, embedder)
-    results = await asyncio.gather(*(cache.documents(["same text"]) for _ in range(8)))
+    results = await asyncio.gather(*(cache.ensure(["same text"]) for _ in range(8)))
     assert len(results) == 8
     assert await pool.fetchval("SELECT count(*) FROM cocode.embedding_cache") == 1
 
@@ -290,7 +314,7 @@ async def test_vectors_that_were_paid_for_are_kept(pool, embedder):
     embedder.refuse = "bad"
     texts = [f"text {n}" for n in range(250)] + ["bad"]
     with pytest.raises(CocodeError, match="refuses a text"):
-        await VectorCache(pool, embedder).documents(texts)
+        await VectorCache(pool, embedder).ensure(texts)
     assert await pool.fetchval("SELECT count(*) FROM cocode.embedding_cache") == 200
 
 
@@ -306,6 +330,6 @@ async def test_sessions_with_the_same_code_do_not_deadlock(pool, embedder):
     )
     texts = [f"text {n}" for n in range(60)]
     for _ in range(2):  # first the vectors are new, then they only have to be marked as used
-        both = (VectorCache(pool, embedder).documents(order) for order in (texts, texts[::-1]))
-        assert [len(vectors) for vectors in await asyncio.gather(*both)] == [60, 60]
+        both = (VectorCache(pool, embedder).ensure(order) for order in (texts, texts[::-1]))
+        assert [len(keys) for keys in await asyncio.gather(*both)] == [60, 60]
         await pool.execute("UPDATE cocode.embedding_cache SET used_on = used_on - 1")

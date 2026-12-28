@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import httpx2
 
 from .config import CocodeError, Settings, api_key
+from .embeddings import KEEP_ALIVE
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ class Reranker:
     def __init__(self, key: str, model: str, client: httpx2.AsyncClient | None = None) -> None:
         self._headers = {"Authorization": f"Bearer {key}"}
         self._model = model
-        self._client = client or httpx2.AsyncClient(timeout=15)
+        self._client = client or httpx2.AsyncClient(timeout=15, limits=KEEP_ALIVE)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Reranker | None:

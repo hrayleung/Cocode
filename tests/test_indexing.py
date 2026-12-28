@@ -12,6 +12,7 @@ import pytest
 
 from cocode_mcp import db
 from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.embeddings import VectorCache
 from cocode_mcp.indexing import Indexer
 from cocode_mcp.search import Searcher
 
@@ -211,7 +212,7 @@ async def test_a_file_that_could_not_be_read_is_tried_again(indexer, pool, repo,
         raise OSError(24, "Too many open files")
 
     with monkeypatch.context() as patched:
-        patched.setattr("cocode_mcp.indexing._read", fail)
+        patched.setattr("cocode_mcp.pipeline._read", fail)
         with pytest.raises(CocodeError, match="Too many open files"):
             await indexer.refresh(repo)
     status = await indexer.refresh(repo)
@@ -230,7 +231,7 @@ async def test_a_slow_first_index_returns_early_and_carries_on(indexer, embedder
     embedder.delay = 1.5
     reports = []
 
-    async def report(done, message):
+    async def report(message):
         reports.append(message)
 
     status = await indexer.refresh(repo, report, patience=0.3)
@@ -350,7 +351,9 @@ async def test_revisions_are_never_used_twice(indexer, repo):
 async def test_an_interrupted_update_is_counted_again(settings, pool, embedder, indexer, repo):
     status = await indexer.refresh(repo)
     # What a process leaves behind that dies after changing the index, before recording it
-    await pool.execute("UPDATE cocode.indexes SET revision = 0, files = 99, chunks = 99")
+    await pool.execute(
+        "UPDATE cocode.indexes SET revision = 0, listing = NULL, files = 99, chunks = 99"
+    )
     second = Indexer(settings, pool, embedder)
     again = await second.refresh(repo)
     assert (again.files, again.chunks) == (status.files, status.chunks) and again.revision
@@ -367,6 +370,45 @@ async def test_sessions_do_not_keep_each_other_busy(
         monkeypatch.setattr(session, "_update", None)
         assert await session.refresh(repo) == first
     await second.close()
+
+
+async def test_a_session_that_finds_nothing_to_do_stays_light(settings, indexer, repo):
+    """CocoIndex takes 30 MB. It is only loaded when a file has changed."""
+    await indexer.refresh(repo)
+    for loaded in (b"False\n", b"True\n"):
+        worker = await start_worker(settings, repo, 0)
+        assert (await ask_worker(worker)).endswith(b" False\n")
+        worker.stdin.close()
+        assert await asyncio.wait_for(worker.stdout.read(), timeout=10) == loaded
+        (repo / "new.py").write_text("def added():\n    return 1\n")
+
+
+async def test_vectors_that_vanish_while_they_are_needed(indexer, pool, tmp_path, monkeypatch):
+    """The rows would be missing without a word."""
+    (tmp_path / "tiny").mkdir()
+    (tmp_path / "tiny" / "a.py").write_text("def only():\n    return 1\n")
+    ensure = VectorCache.ensure
+
+    async def lose(self, texts):
+        keys = await ensure(self, texts)
+        await pool.execute("DELETE FROM cocode.embedding_cache")
+        return keys
+
+    with monkeypatch.context() as patched:
+        patched.setattr(VectorCache, "ensure", lose)
+        with pytest.raises(CocodeError, match="Vectors disappeared while they were being used"):
+            await indexer.refresh(tmp_path / "tiny")
+    assert (await indexer.refresh(tmp_path / "tiny")).files == 1
+
+
+async def test_an_index_in_use_is_kept(settings, pool, embedder, indexer, repo):
+    """Even if its files never change."""
+    await indexer.refresh(repo)
+    await pool.execute("UPDATE cocode.indexes SET used_at = now() - interval '29 days'")
+    await indexer.refresh(repo)
+    await pool.execute("UPDATE cocode.indexes SET used_at = used_at - interval '29 days'")
+    await indexer.forget_old_projects()
+    assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 1
 
 
 async def test_two_computers_with_one_database(settings, pool, embedder, indexer, repo):
@@ -396,7 +438,7 @@ async def test_indexes_of_deleted_folders_are_removed(
     fresh = Indexer(settings, pool, embedder)
     await fresh.forget_old_projects()
     assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 3  # not on the first day
-    await pool.execute("UPDATE cocode.indexes SET updated_at = now() - interval '2 days'")
+    await pool.execute("UPDATE cocode.indexes SET used_at = now() - interval '2 days'")
     await fresh.forget_old_projects()
     left = {row["schema_name"] for row in await pool.fetch("SELECT * FROM cocode.indexes")}
     assert left == {kept.schema, other.schema}
@@ -404,7 +446,7 @@ async def test_indexes_of_deleted_folders_are_removed(
     assert not (settings.home / "state" / gone.schema).exists()
 
     # Nobody can tell whether another computer still exists. A month without use has to do
-    await pool.execute("UPDATE cocode.indexes SET updated_at = now() - interval '31 days'")
+    await pool.execute("UPDATE cocode.indexes SET used_at = now() - interval '31 days'")
     await fresh.forget_old_projects()
     assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 0
     assert (await fresh.refresh(repo)).files == 3

@@ -1,7 +1,11 @@
 """Tests for AST-based import extraction."""
 
-from cocode_mcp.files import get_language_from_file
-from cocode_mcp.parsing import extract_imports_ast, is_language_supported
+from cocode_mcp.files import AST_LANGUAGES, get_language_from_file
+from cocode_mcp.parsing import read_code
+
+
+def extract_imports_ast(code: str, language: str) -> list[str]:
+    return read_code(code, language, "file")[1]
 
 
 class TestPythonImportExtraction:
@@ -368,20 +372,14 @@ class TestLanguageSupport:
     """Test language support checks."""
 
     def test_supported_languages(self):
-        """Test that main languages are supported."""
-        assert is_language_supported("python")
-        assert is_language_supported("go")
-        assert is_language_supported("rust")
-        assert is_language_supported("c")
-        assert is_language_supported("cpp")
-        assert is_language_supported("javascript")
-        assert is_language_supported("typescript")
+        """Every parsed language has a grammar, and queries that fit it."""
+        for language in set(AST_LANGUAGES.values()):
+            assert read_code("x", language, "file") == ([], [])
 
     def test_unsupported_language(self):
-        """Test unsupported language."""
-        assert not is_language_supported("ruby")
-        assert not is_language_supported("java")
-        assert not is_language_supported("unknown")
+        """Other languages give nothing, rather than an error."""
+        for language in ("ruby", "java", "unknown"):
+            assert read_code("def x; end", language, "file") == ([], [])
 
 
 class TestEdgeCases:

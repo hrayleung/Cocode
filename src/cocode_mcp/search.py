@@ -8,7 +8,6 @@ the constants below.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -91,6 +90,13 @@ class Answer:
     note: str = ""  # why the answer may be worse than usual, for the agent
 
 
+def embed(embedder: Embedder, question: str) -> asyncio.Future[bytes]:
+    """Begin to embed a question."""
+    vector = asyncio.ensure_future(embedder.query(question.replace("\0", " ")))
+    vector.add_done_callback(lambda v: v.cancelled() or v.exception())  # nobody may ask for it
+    return vector
+
+
 class Searcher:
     def __init__(
         self,
@@ -110,15 +116,15 @@ class Searcher:
         status: IndexStatus,
         question: str,
         *,
+        vector: asyncio.Future[bytes] | None = None,
         limit: int = 8,
         identifiers: Sequence[str] = (),
         include_tests: bool = False,
     ) -> Answer:
         """Find up to `limit` files. Without the embedding service, only by words."""
-        question = question.replace("\0", " ")  # which PostgreSQL does not accept
-        words = " ".join([question, *identifiers]).replace("\0", " ")
+        words = " ".join([question, *identifiers]).replace("\0", " ")  # PostgreSQL rejects it
         by_meaning, by_words = await asyncio.gather(
-            self._by_meaning(status, question),
+            self._by_meaning(status, question, vector),
             self._by_words(status, words),
             return_exceptions=True,
         )
@@ -150,10 +156,12 @@ class Searcher:
         await self._add_neighbours(status, files, tests="test" in about)
         return Answer(files, note)
 
-    async def _by_meaning(self, status: IndexStatus, question: str) -> list[int]:
+    async def _by_meaning(
+        self, status: IndexStatus, question: str, vector: asyncio.Future[bytes] | None = None
+    ) -> list[int]:
         rows = await self._pool.fetch(
             f'SELECT id FROM "{status.schema}".chunks ORDER BY embedding <=> $1 LIMIT $2',
-            await self._embedder.query(question),
+            await (vector or embed(self._embedder, question)),
             CANDIDATES,
         )
         return [row["id"] for row in rows]
@@ -209,9 +217,7 @@ class Searcher:
         revision, graph = self._graphs.get(status.schema, (-1, None))
         if graph is None or revision != status.revision or not status.revision:
             rows = await self._pool.fetch(f'SELECT path, imports FROM "{status.schema}".files')
-            graph = ImportGraph(
-                {row["path"]: _names(row["imports"]) for row in rows}, _go_module(status)
-            )
+            graph = ImportGraph({row["path"]: row["imports"] for row in rows}, _go_module(status))
             self._graphs[status.schema] = (status.revision, graph)
         return graph
 
@@ -233,10 +239,6 @@ def _best_files(hits: Sequence[Hit], limit: int) -> list[FileResult]:
         scores[hit.path] += hit.score * _NEXT_PIECE ** len(file.hits)
         file.hits.append(hit)
     return sorted(files.values(), key=lambda file: -scores[file.path])[:limit]
-
-
-def _names(stored: str | list[str]) -> list[str]:
-    return json.loads(stored) if isinstance(stored, str) else stored
 
 
 def _go_module(status: IndexStatus) -> str:

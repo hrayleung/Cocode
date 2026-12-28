@@ -39,12 +39,12 @@ FOLDER = Path.home() / ".cache/cocode-evals"
 
 
 class ByWords(Searcher):
-    async def _by_meaning(self, status: IndexStatus, question: str) -> list[int]:
+    async def _by_meaning(self, *_: object) -> list[int]:
         return []
 
 
 class ByMeaning(Searcher):
-    async def _by_words(self, status: IndexStatus, words: str) -> list[int]:
+    async def _by_words(self, *_: object) -> list[int]:
         return []
 
 
