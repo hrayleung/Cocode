@@ -2,7 +2,7 @@
 
 import os
 
-__version__ = "0.2.0"  # pyproject.toml reads it from here
+__version__ = "0.3.0"  # pyproject.toml reads it from here
 
 # CocoIndex reports usage at import and on every update. This tool reads private code, so it
 # stays quiet unless the user opts in by setting this to 0.
