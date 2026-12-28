@@ -1,33 +1,22 @@
-"""The MCP server: two tools, with answers written for an agent to read."""
+"""The front of the server: everything a client wants to know before it calls a tool.
+
+Every session of Claude Code starts a server, and most of them are never asked anything. So this
+module imports next to nothing: a waiting server takes 7 MB and starts in 0.03 s. The rest is
+loaded with the first tool call.
+
+It speaks the Model Context Protocol over stdin and stdout, as much of it as two tools need. The
+official SDK would take 56 MB and 0.4 s for that. The tests use its client, so that both agree.
+https://modelcontextprotocol.io/specification/2026-07-28/basic
+"""
 
 from __future__ import annotations
 
-import argparse
-import asyncio
-import contextlib
-import logging
-import re
+import json
+import os
+import select
 import sys
-from collections.abc import AsyncIterator, Sequence
-from dataclasses import replace
-from pathlib import Path
-from typing import Annotated
 
-import asyncpg
-from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
-from pydantic import Field
-
-from . import __version__, db
-from .config import CocodeError, Settings
-from .embeddings import Embedder
-from .indexing import Indexer, IndexStatus
-from .rerank import Reranker
-from .search import FileResult, Hit, Searcher
-
-logger = logging.getLogger(__name__)
+from . import __version__
 
 INSTRUCTIONS = """\
 Start with codebase_retrieval_full when a task or question describes what code does and you do not \
@@ -35,244 +24,240 @@ know yet where that code is: a bug report, "how does login work", "where are fai
 retried". One call returns the functions that matter in full, with file paths and line numbers. \
 Use grep when you already have the exact name or string, or need every occurrence of it."""
 
-# Pieces shown in full for the first and second file, which hold the answer 9 times out of 10.
-# The other files are listed: their code would double what the agent has to read.
-_IN_FULL = (3, 2)
-_LISTED = 4  # matches named per file, on top of those
+_PATH = {
+    "type": "string",
+    "description": "Folder of the project. Defaults to the current directory.",
+}
+
+TOOLS = [
+    {
+        "name": "codebase_retrieval_full",
+        "title": "Search code by meaning",
+        "description": """\
+Find the code behind a task or question, described in plain words.
+
+The first step when you know what the code does but not where it is, as with a bug report or "how \
+does login work". Searches by meaning and by words at once, so there is no need to guess names. \
+Returns the best functions in full, grouped by file, with line numbers and the files each one \
+imports or is used by. Always matches the files on disk. If you already have an exact name or \
+string, use grep.""",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 10_000,
+                    "description": "What the code does, or the task itself, in plain words.",
+                },
+                "path": _PATH,
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "default": 8,
+                    "description": "How many files to return.",
+                },
+                "identifiers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Names that may appear in the code, if you can guess any.",
+                },
+                "include_tests": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Rank tests as high as other code.",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "clear_index",
+        "title": "Clear a search index",
+        "description": """\
+Delete a project's search index, so that the next search rebuilds it.
+
+Rarely needed, because every search updates the index. Source files are not touched.""",
+        "inputSchema": {"type": "object", "properties": {"path": _PATH}},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+]
+
+# Since 2026-07-28 every request names the version it uses. Before, "initialize" settled it once
+_MODERN = ["2026-07-28"]
+_LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+_VERSION = "io.modelcontextprotocol/protocolVersion"
+_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+_ME = {"name": "cocode", "version": __version__}
+_ABOUT_ME = {"capabilities": {"tools": {}}, "instructions": INSTRUCTIONS}
+_CACHING = {"ttlMs": 3_600_000, "cacheScope": "public"}
 
 
-class Engine:
-    """Everything a tool call needs.
+# --- Messages ---------------------------------------------------------------------------------
 
-    Connects on first use rather than at startup, so that a missing key or a stopped database is
-    explained to the agent instead of leaving the server unable to start.
+
+def receive(line: bytes) -> tuple[dict, dict | None]:
+    """Read one message: gives a tool call or cancellation to act on, or else the reply, if any."""
+    try:
+        message = json.loads(line)
+    except (ValueError, RecursionError):
+        return {}, _failure({}, -32700, "This is not JSON.") if line.strip() else None
+    if not isinstance(message, dict):
+        return {}, _failure({}, -32600, "Every line must hold one message.")
+    if "method" not in message:  # an answer, though we never ask
+        return {}, None
+    if "id" not in message:
+        return message if message["method"] == "notifications/cancelled" else {}, None
+    if type(message["id"]) not in {str, int}:
+        return {}, _failure({}, -32600, "The id of a request must be a string or a number.")
+    reply = _reply(message)
+    return {} if reply else message, reply
+
+
+def meta(message: dict) -> dict:
+    """What a request says about itself."""
+    params = message.get("params")
+    found = params.get("_meta") if isinstance(params, dict) else None
+    return found if isinstance(found, dict) else {}
+
+
+def success(request: dict, **result: object) -> dict:
+    if _VERSION in meta(request):  # earlier versions do not know these fields
+        about = {"io.modelcontextprotocol/serverInfo": _ME}
+        result = {"resultType": "complete", **result, "_meta": about}
+    return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+
+
+def _failure(request: dict, code: int, message: str, **data: object) -> dict:
+    error = {"code": code, "message": message} | ({"data": data} if data else {})
+    return {"jsonrpc": "2.0", "id": request.get("id"), "error": error}
+
+
+def _reply(request: dict) -> dict | None:
+    """The answer to a request, or None if it is a tool call that can be carried out."""
+    method, about = request["method"], meta(request)
+    params = request.get("params") or {}
+    if _VERSION in about or method == "server/discover":
+        if missing := [key for key in (_VERSION, _CAPABILITIES) if key not in about]:
+            return _failure(request, -32602, f"_meta lacks {' and '.join(missing)}.")
+        if about[_VERSION] not in _MODERN:
+            details = {"supported": _MODERN, "requested": about[_VERSION]}
+            return _failure(request, -32022, "Unsupported protocol version", **details)
+    if not isinstance(params, dict):
+        return _failure(request, -32602, "params must be an object.")
+    match method:
+        case "server/discover":
+            return success(request, supportedVersions=_MODERN, **_ABOUT_ME, **_CACHING)
+        case "initialize":
+            wanted = params.get("protocolVersion")
+            version = wanted if wanted in _LEGACY else _LEGACY[0]
+            return success(request, protocolVersion=version, serverInfo=_ME, **_ABOUT_ME)
+        case "tools/list":
+            return success(request, tools=TOOLS, **(_CACHING if about.get(_VERSION) else {}))
+        case "ping":
+            return success(request)
+        case "tools/call":
+            if params.get("name") not in [tool["name"] for tool in TOOLS]:
+                return _failure(request, -32602, f"Unknown tool: {params.get('name')}")
+            if not isinstance(params.get("arguments") or {}, dict):
+                return _failure(request, -32602, "arguments must be an object.")
+            return None
+    return _failure(request, -32601, f"Method not found: {method}")
+
+
+# --- The connection ---------------------------------------------------------------------------
+
+
+class Wire:
+    """The two ends of the connection to the client.
+
+    Nothing else may read or write there. So they get new places, and in the old ones a program
+    that is started finds an empty input, and a stray print() ends up in the log.
     """
 
-    def __init__(self, settings: Settings | None = None, embedder: Embedder | None = None) -> None:
-        self._settings = settings
-        self._embedder = embedder
-        self._lock = asyncio.Lock()
-        self._pool: asyncpg.Pool | None = None
-        self._reranker: Reranker | None = None
-        self.settings: Settings
-        self.indexer: Indexer
-        self.searcher: Searcher
+    def __init__(self) -> None:
+        self._input, self._output = os.dup(0), os.dup(1)
+        self._rest = b""
+        self._hide()
 
-    async def connect(self) -> None:
-        async with self._lock:
-            if self._pool:
-                return
-            self.settings = self._settings or Settings.from_env()
-            embedder = self._embedder or Embedder.from_settings(self.settings)
-            self._reranker = Reranker.from_settings(self.settings)
-            pool = await db.connect(self.settings.database_url)
-            try:
-                self.indexer = Indexer(self.settings, pool, embedder)
-            except BaseException:
-                pool.terminate()
-                raise
-            self.searcher = Searcher(self.settings, pool, embedder, self._reranker)
-            self._embedder, self._pool = embedder, pool
-            try:
-                await db.forget_unused_vectors(pool)
-                await self.indexer.forget_old_projects()
-            except Exception:  # tidying up is no reason to refuse to work
-                logger.exception("Could not remove old data")
-
-    async def close(self) -> None:
-        if self._pool:
-            await self.indexer.close()
-            await self._pool.close()
-        for client in (self._embedder, self._reranker):
-            if client:
-                await client.close()
-
-
-def create_server(engine: Engine) -> MCPServer:
-    @contextlib.asynccontextmanager
-    async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
+    def _hide(self) -> None:
+        nothing = os.open(os.devnull, os.O_RDWR)
+        os.dup2(nothing, 0)
         try:
-            yield
-        finally:
-            await engine.close()
+            os.dup2(2, 1)
+        except OSError:  # started without stderr
+            os.dup2(nothing, 1)
+        os.close(nothing)
 
-    server = MCPServer("cocode", instructions=INSTRUCTIONS, version=__version__, lifespan=lifespan)
+    # Python's own readers and writers are not used, because they can crash the process if it ends
+    # while a thread is waiting in one of them
 
-    @server.tool(
-        title="Search code by meaning",
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
-        structured_output=False,
-    )
-    async def codebase_retrieval_full(
-        ctx: Context,
-        query: Annotated[
-            str,
-            Field(
-                min_length=1,
-                max_length=10_000,
-                description="What the code does, or the task itself, in plain words.",
-            ),
-        ],
-        path: Annotated[
-            str | None,
-            Field(description="Folder of the project. Defaults to the current directory."),
-        ] = None,
-        top_k: Annotated[int, Field(ge=1, le=30, description="How many files to return.")] = 8,
-        identifiers: Annotated[
-            list[str] | None,
-            Field(description="Names that may appear in the code, if you can guess any."),
-        ] = None,
-        include_tests: Annotated[
-            bool, Field(description="Rank tests as high as other code.")
-        ] = False,
-    ) -> str:
-        """Find the code behind a task or question, described in plain words.
+    def read(self, patience: float | None = None) -> bytes | None:
+        """The next line. Empty when the client is gone, None if it said nothing for so long."""
+        while b"\n" not in self._rest:
+            waited_for = [self._input]
+            if patience is not None and not self._rest:
+                waited_for, _, _ = select.select([self._input], [], [], patience)
+            if not waited_for:
+                return None
+            data = os.read(self._input, 65_536)
+            if not data:
+                line, self._rest = self._rest, b""
+                return line
+            self._rest += data
+        line, end, self._rest = self._rest.partition(b"\n")
+        return line + end
 
-        The first step when you know what the code does but not where it is, as with a bug report
-        or "how does login work". Searches by meaning and by words at once, so there is no need to
-        guess names. Returns the best functions in full, grouped by file, with line numbers and
-        the files each one imports or is used by. Always matches the files on disk. If you already
-        have an exact name or string, use grep.
+    def send(self, message: dict) -> None:
+        data = memoryview(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        while data:
+            data = data[os.write(self._output, data) :]
+
+    def restart(self) -> None:
+        """Replace the process by a fresh one, which gives back all memory.
+
+        The client does not notice, because nothing it said before matters for what comes next.
+        Returns only if that is not possible.
         """
-        ticks = 0
-
-        async def report(message: str) -> None:
-            nonlocal ticks
-            ticks += 1  # progress must grow with every report, even while one file is slow
-            await ctx.report_progress(ticks, message=message)
-
-        with _explained():
-            await engine.connect()
-            status = await engine.indexer.refresh(path or Path.cwd(), report)
-            if not status.chunks:
-                raise CocodeError(
-                    status.note
-                    or f"There are no source files to search in {status.root}. Files that Git "
-                    "ignores are left out."
-                )
-            answer = await engine.searcher.search(
-                status,
-                query,
-                limit=top_k,
-                identifiers=identifiers or (),
-                include_tests=include_tests,
-            )
-        notes = " ".join(filter(None, (status.note, answer.note)))
-        return render(replace(status, note=notes), answer.files, engine.settings.output_chars)
-
-    @server.tool(
-        title="Clear a search index",
-        annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=True),
-        structured_output=False,
-    )
-    async def clear_index(
-        path: Annotated[
-            str | None,
-            Field(description="Folder of the project. Defaults to the current directory."),
-        ] = None,
-    ) -> str:
-        """Delete a project's search index, so that the next search rebuilds it.
-
-        Rarely needed, because every search updates the index. Source files are not touched.
-        """
-        with _explained():
-            await engine.connect()
-            existed = await engine.indexer.clear(path or Path.cwd())
-        return "Index cleared. The next search rebuilds it." if existed else "There was no index."
-
-    return server
-
-
-@contextlib.contextmanager
-def _explained():
-    """Tell the agent what went wrong. By default the SDK only says that the tool failed."""
-    try:
-        yield
-    except CocodeError as error:
-        raise ToolError(str(error)) from error
-    except (
-        asyncpg.UndefinedTableError,
-        asyncpg.UndefinedColumnError,
-        asyncpg.InvalidSchemaNameError,
-    ) as error:
-        raise ToolError(
-            "The index was removed or is being rebuilt. Ask again in a moment."
-        ) from error
-    except (
-        asyncpg.PostgresConnectionError,
-        asyncpg.AdminShutdownError,
-        asyncpg.InterfaceError,
-    ) as error:
-        raise ToolError(f"The connection to PostgreSQL was lost ({error}). Ask again.") from error
-    except (asyncpg.PostgresError, OSError) as error:
-        logger.exception("The database or a file could not be used")
-        raise ToolError(f"{type(error).__name__}: {error}") from error
-    except Exception as error:
-        logger.exception("Unexpected error")
-        raise ToolError(f"Cocode has a bug here. {type(error).__name__}: {error}") from error
-
-
-def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str:
-    """Lay out results: the best code in full, the rest by name, within a character budget."""
-    parts: list[str] = []
-    left = budget
-
-    def add(text: str) -> bool:
-        """Append text, unless it no longer fits."""
-        nonlocal left
-        if len(text) >= left:
-            return False
-        parts.append(text)
-        left -= len(text) + 1
-        return True
-
-    add(f"Searched {status.files} files in {status.root}.")
-    if status.note:
-        add(f"Note: {status.note}")
-    if not files:
-        add("Nothing matched.")
-    for number, file in enumerate(files):
-        full = _IN_FULL[number] if number < len(_IN_FULL) else 0
-        if not add(f"\n## {file.path}"):
-            break
-        if full and (file.imports or file.used_by):
-            links = (("imports", file.imports), ("used by", file.used_by))
-            add(" | ".join(f"{label} {', '.join(paths)}" for label, paths in links if paths))
-        listed = 0
-        for position, hit in enumerate(file.hits):
-            fence = "`" * max(3, *(len(ticks) + 1 for ticks in re.findall("`{3,}", hit.content)), 3)
-            code = f"\n{_label(hit)}\n{fence}{hit.language}\n{hit.content}\n{fence}"
-            if position < full and add(code):
-                continue
-            if listed == _LISTED:
-                break
-            if full and not listed:
-                add("\nAlso matching:")
-            add(f"- {_label(hit)}{_hint(hit)}")
-            listed += 1
-    return "\n".join(parts)
-
-
-def _label(hit: Hit) -> str:
-    lines = f"L{hit.start_line}-{hit.end_line}"
-    if hit.symbol:
-        return f"{lines} {hit.kind} {hit.symbol}"
-    return f"{lines} module-level code" if hit.kind == "module" else lines
-
-
-def _hint(hit: Hit) -> str:
-    """What to expect at a place that is only listed."""
-    line = hit.signature or ("" if hit.symbol else hit.content.strip().split("\n")[0])
-    return f": `{line[:120]}`" if line else ""
+        if self._rest:
+            return
+        os.dup2(self._input, 0)
+        os.dup2(self._output, 1)
+        try:
+            os.execv(sys.executable, sys.orig_argv)
+        except OSError:  # such as after an update that moved everything
+            self._hide()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="cocode", description=(__doc__ or "").strip())
-    parser.add_argument("--version", action="version", version=f"cocode {__version__}")
-    parser.parse_args()
-    # stdout carries the protocol, so logs go to stderr
-    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
-    create_server(Engine()).run()
+    if len(sys.argv) > 1:
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="cocode", description="Finds code by meaning (MCP).")
+        parser.add_argument("--version", action="version", version=f"cocode {__version__}")
+        parser.parse_args()
+    wire = Wire()
+    try:
+        while line := wire.read():
+            message, reply = receive(line)
+            if reply:
+                wire.send(reply)
+            elif message.get("method") == "tools/call":
+                from .session import serve  # now it gets serious
+
+                if not serve(wire, message):
+                    break
+                wire.restart()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
 
 
 if __name__ == "__main__":

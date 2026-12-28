@@ -11,10 +11,12 @@ from pathlib import Path
 import asyncpg
 from mcp import Client, StdioServerParameters
 
-from cocode_mcp.config import Settings
+from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.engine import Engine, render
 from cocode_mcp.indexing import IndexStatus
 from cocode_mcp.search import FileResult, Hit
-from cocode_mcp.server import Engine, create_server, render
+
+from .wire import connected
 
 
 def with_client(test):
@@ -24,8 +26,7 @@ def with_client(test):
     async def run(settings, embedder, **fixtures):
         if "embedder" in inspect.signature(test).parameters:
             fixtures["embedder"] = embedder
-        server = create_server(Engine(settings, embedder))
-        async with Client(server, raise_exceptions=True) as client:
+        async with Client(connected(Engine(settings, embedder))) as client:
             await test(client=client, **fixtures)
 
     parameters = [p for name, p in inspect.signature(test).parameters.items() if name != "client"]
@@ -53,7 +54,7 @@ async def test_tools(client):
     search = tools["codebase_retrieval_full"]
     assert search.annotations.read_only_hint is True
     assert search.input_schema["required"] == ["query"]
-    assert "ctx" not in search.input_schema["properties"]
+    assert set(search.input_schema["properties"]) >= {"query", "path", "identifiers"}
 
 
 @with_client
@@ -185,6 +186,24 @@ async def test_helpful_errors(client, embedder, repo, tmp_path):
 
 
 @with_client
+async def test_a_question_is_sent_once(client, embedder, repo, monkeypatch):
+    """It leaves before anything else is done, and a refusal is not asked for a second time."""
+    await ask(client, "total price", repo)
+    asked = []
+
+    async def refuse(text):
+        asked.append(text)
+        raise CocodeError("No.")
+
+    monkeypatch.setattr(embedder, "query", refuse)
+    failed, text = await ask(client, "total\0 price", repo)
+    assert not failed and "\nNote: No. Until then, results only match words" in text
+    assert asked == ["total  price"]
+    failed, text = await ask(client, "total price", repo / "missing")
+    assert failed and "There is no directory" in text and len(asked) == 2
+
+
+@with_client
 async def test_an_answer_without_the_embedding_service_says_so(client, embedder, repo):
     await ask(client, "total price", repo)
     embedder.offline = True
@@ -195,7 +214,6 @@ async def test_an_answer_without_the_embedding_service_says_so(client, embedder,
 
 @with_client
 async def test_every_error_names_its_cause(client, repo, monkeypatch):
-    """By default the SDK only says that the tool failed."""
     await ask(client, "price", repo)
     for error, expected in (
         (asyncpg.ConnectionDoesNotExistError("closed"), "PostgreSQL was lost (closed). Ask"),
@@ -215,12 +233,29 @@ async def test_every_error_names_its_cause(client, repo, monkeypatch):
     assert (await ask(client, "price", repo))[0] is False
 
 
+async def test_closing_never_fails(settings, embedder, repo, monkeypatch):
+    """The process is about to end or to start over. Neither may be prevented."""
+    monkeypatch.setattr("cocode_mcp.engine._CLOSING", 0.2)
+    for problem in (asyncpg.InterfaceError("connection is closed"), None):
+
+        async def close(self, _problem=problem):
+            if _problem:
+                raise _problem
+            await asyncio.sleep(60)  # a database that does not answer any more
+
+        engine = Engine(settings, embedder)
+        with monkeypatch.context() as patched:
+            async with Client(connected(engine)) as client:
+                assert (await ask(client, "price", repo))[0] is False
+                patched.setattr(asyncpg.Pool, "close", close)
+
+
 async def test_tidying_up_is_no_reason_to_fail(settings, embedder, repo, monkeypatch):
     async def fail(_self):
         raise PermissionError(13, "not allowed")
 
     monkeypatch.setattr("cocode_mcp.indexing.Indexer.forget_old_projects", fail)
-    async with Client(create_server(Engine(settings, embedder)), raise_exceptions=True) as client:
+    async with Client(connected(Engine(settings, embedder))) as client:
         assert (await ask(client, "price", repo))[0] is False
 
 
@@ -228,7 +263,7 @@ async def test_recovers_once_postgres_is_back(settings, embedder, repo):
     engine = Engine(
         Settings(database_url="postgresql://localhost:1/cocode", home=settings.home), embedder
     )
-    async with Client(create_server(engine), raise_exceptions=True) as client:
+    async with Client(connected(engine)) as client:
         failed, text = await ask(client, "price", repo)
         assert failed and "PostgreSQL is not running at localhost:1/cocode" in text
         engine._settings = settings
@@ -241,6 +276,7 @@ async def test_the_installed_command_over_stdio(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
     env |= {
         "COCODE_HOME": str(tmp_path),
+        "COCOINDEX_DATABASE_URL": "postgresql://localhost:1/none",  # never the one in .env
         "EMBEDDING_PROVIDER": "google",
         "GOOGLE_API_KEY": "",
         "GEMINI_API_KEY": "",

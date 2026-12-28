@@ -1,6 +1,6 @@
 [project]
 name = "cocode-mcp"
-version = "0.2.0"
+dynamic = ["version"]
 description = "MCP server for code search by meaning: whole functions, hybrid vector and keyword ranking, always up to date"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,7 +25,6 @@ dependencies = [
     "asyncpg>=0.31,<1",
     "cocoindex>=1.4.1,<1.5",
     "httpx2>=2.10,<3",
-    "mcp>=2.4,<3",
     "pathspec>=1.1,<2",
     "python-dotenv>=1.1,<2",
     "tree-sitter>=0.25,<0.28",
@@ -48,6 +47,7 @@ cocode = "cocode_mcp.server:main"
 
 [dependency-groups]
 dev = [
+    "mcp>=2.4,<3",  # its client talks to our server in the tests
     "pytest>=8",
     "pytest-asyncio>=1",
     "ruff>=0.12",
@@ -56,6 +56,9 @@ dev = [
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/cocode_mcp/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cocode_mcp"]
