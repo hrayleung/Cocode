@@ -37,7 +37,7 @@ The search on its own answers 114 questions about four projects. How often is th
 | Commit messages | 56% | 62% | **74%** | 94% |
 | Commit messages without names from the code | 46% | 54% | **56%** | 81% |
 
-[evals/](evals/README.md) has the method, the details and the limits of these numbers.
+[evals/](https://github.com/hrayleung/Cocode/blob/master/evals/README.md) has the method, the details and the limits of these numbers.
 
 ## Quick start
 
@@ -145,7 +145,7 @@ switches to another service by itself, because vectors of different models canno
 
 Put them in `~/.cocode/.env`, or in the environment, which wins. A key that a shell profile exports
 is used even if the file has a newer one.
-[.env.example](.env.example) lists all of them with their defaults. The ones you may need:
+[.env.example](https://github.com/hrayleung/Cocode/blob/master/.env.example) lists all of them with their defaults. The ones you may need:
 
 | | |
 |---|---|
@@ -211,6 +211,6 @@ uv run python evals/run.py --help
 ```
 
 The tests use a local PostgreSQL installation that has pgvector, or the server in
-`COCODE_TEST_DATABASE_URL`. [AGENTS.md](AGENTS.md) explains how the code is organised.
+`COCODE_TEST_DATABASE_URL`. [AGENTS.md](https://github.com/hrayleung/Cocode/blob/master/AGENTS.md) explains how the code is organised.
 
 MIT licensed.
