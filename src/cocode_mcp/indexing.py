@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 INDEX_VERSION = 1  # raise when the tables below change
 
+# Seconds to wait for another session. It usually only looks for changes, or indexes a few edits
+_LOCK_PATIENCE = 3.0
+
 Report = Callable[[int, str], Awaitable[None]]
 
 ROOT = coco.ContextKey[Path]("cocode/root")
@@ -288,7 +291,7 @@ class Indexer:
         busy = CocodeError("This index is being updated. Try again when that is finished.")
         if project.lock.locked():
             raise busy
-        async with project.lock, self._exclusive(project, wait=False) as mine:
+        async with project.lock, self._exclusive(project, _LOCK_PATIENCE) as mine:
             if not mine:
                 raise busy
             project.status = None
@@ -306,7 +309,7 @@ class Indexer:
         for row in rows:
             project = _Project(Path(row["path"]), row["schema_name"])
             if self._is_gone(project):
-                async with self._exclusive(project, wait=False) as mine:
+                async with self._exclusive(project, 0.01) as mine:
                     if mine:
                         await self._drop(project)
 
@@ -345,7 +348,7 @@ class Indexer:
                 project.started_at = started_at
                 return stored  # CocoIndex would find nothing to do, but takes longer to say so
             usable = stored if stored and stored.chunks else None
-            async with self._exclusive(project, wait=usable is None) as mine:
+            async with self._exclusive(project, _LOCK_PATIENCE if usable else None) as mine:
                 if usable and not mine:
                     return replace(
                         usable,
@@ -360,18 +363,23 @@ class Indexer:
             return project.status
 
     @contextlib.asynccontextmanager
-    async def _exclusive(self, project: _Project, *, wait: bool) -> AsyncIterator[bool]:
-        """Hold the right to change an index, across all processes on this database."""
+    async def _exclusive(self, project: _Project, wait: float | None) -> AsyncIterator[bool]:
+        """Hold the right to change an index, across all processes on this database.
+
+        Gives False if another session still has it after `wait` seconds. None waits for ever.
+        """
         digest = hashlib.sha256(project.schema.encode()).digest()
         key = int.from_bytes(digest[:8], "big", signed=True)
         # Not from the pool: if enough updates held one of its connections each, none would be
         # left for the work itself. The lock ends with the connection, even if this process dies
         connection = await open_connection(self._settings.database_url)
         try:
-            held = await connection.fetchval("SELECT pg_try_advisory_lock($1)", key)
-            if wait and not held:
+            await connection.execute(f"SET lock_timeout = {round((wait or 0) * 1000)}")
+            try:
                 await connection.execute("SELECT pg_advisory_lock($1)", key)
                 held = True
+            except asyncpg.LockNotAvailableError:
+                held = False
             yield held
         finally:
             await connection.close()

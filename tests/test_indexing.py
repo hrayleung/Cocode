@@ -226,6 +226,25 @@ async def test_many_projects_at_once(indexer, repo, tmp_path):
     assert {(status.files, status.note) for status in statuses} == {(3, "")}
 
 
+async def test_a_busy_session_is_waited_for_a_moment(
+    indexer, embedder, settings, repo, monkeypatch
+):
+    await indexer.refresh(repo)
+    (repo / "new.py").write_text("def added():\n    return 1\n")
+    embedder.delay = 1.0
+    other = Indexer(settings, indexer._pool, embedder)
+    busy = asyncio.create_task(other.refresh(repo))
+    await asyncio.sleep(0.3)
+    monkeypatch.setattr("cocode_mcp.indexing._LOCK_PATIENCE", 0.1)
+    status = await indexer.refresh(repo)
+    assert "Another session is updating this index" in status.note and status.files == 3
+    monkeypatch.undo()
+    status = await indexer.refresh(repo)
+    assert (status.note, status.files) == ("", 4)
+    await busy
+    await other.close()
+
+
 async def test_shutting_down_while_indexing(settings, pool, embedder, repo):
     embedder.delay = 5
     indexer = Indexer(settings, pool, embedder)
