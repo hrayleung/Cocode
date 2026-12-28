@@ -17,6 +17,7 @@ from . import db
 from .config import CocodeError, Settings
 from .embeddings import Embedder
 from .indexing import Indexer, IndexStatus
+from .previews import telling_line, words
 from .rerank import Reranker
 from .search import FileResult, Hit, Searcher, embed
 
@@ -136,7 +137,8 @@ class Engine:
             include_tests=include_tests,
         )
         notes = " ".join(filter(None, (status.note, answer.note)))
-        return render(replace(status, note=notes), answer.files, self._settings.output_chars)
+        asked = " ".join([query, *identifiers])
+        return render(replace(status, note=notes), answer.files, self._settings.output_chars, asked)
 
     async def _clear(self, path: str | None = None) -> str:
         existed = await self._indexer.clear(path or Path.cwd())
@@ -170,10 +172,13 @@ def _explained() -> Iterator[None]:
         raise ToolError(f"Cocode has a bug here. {type(error).__name__}: {error}") from error
 
 
-def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str:
+def render(
+    status: IndexStatus, files: Sequence[FileResult], budget: int, question: str = ""
+) -> str:
     """Lay out results: the best code in full, the rest by name, within a character budget."""
     parts: list[str] = []
     left = budget
+    wanted = words(question)
 
     def add(text: str) -> bool:
         """Append text, unless it no longer fits."""
@@ -208,7 +213,7 @@ def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str
                 break
             if full and not listed:
                 add("\nAlso matching:")
-            add(f"- {_label(hit)}{_hint(hit)}")
+            add(f"- {_label(hit)}{_hint(hit, wanted)}")
             listed += 1
     return "\n".join(parts)
 
@@ -220,7 +225,9 @@ def _label(hit: Hit) -> str:
     return f"{lines} module-level code" if hit.kind == "module" else lines
 
 
-def _hint(hit: Hit) -> str:
+def _hint(hit: Hit, wanted: set[str]) -> str:
     """What to expect at a place that is only listed."""
-    line = hit.signature or ("" if hit.symbol else hit.content.strip().split("\n")[0])
+    line = hit.signature
+    if not hit.symbol or (line and line[:40] not in " ".join(hit.content.split())):
+        line = telling_line(hit.content, wanted)  # it has no name, or continues a long function
     return f": `{line[:120]}`" if line else ""

@@ -134,6 +134,30 @@ async def test_words_still_work_without_the_embedding_service(
     assert (await searcher.search(status, "callback handler")).note == ""
 
 
+@pytest.mark.parametrize("offline", [False, True])
+async def test_imports_find_a_file_but_are_not_shown(
+    settings, pool, embedder, indexer, project, monkeypatch, offline
+):
+    """They match by the name of the file, and say nothing about it."""
+    (project / "app" / "zebra.py").write_text(
+        "import quagga\n\n\ndef paint(stripes):\n    return stripes\n\n\n"
+        "def feed(animal):\n    return animal.eat()\n"
+    )
+    (project / "app" / "only.py").write_text("import okapi\n")
+    status = await indexer.refresh(project)
+    searcher = Searcher(settings, pool, embedder)
+    embedder.offline = offline
+    monkeypatch.setattr("cocode_mcp.search.CANDIDATES", 1)  # so that only the import is found
+    (file,) = (await searcher.search(status, "quagga", limit=1)).files
+    assert file.path == "app/zebra.py"
+    assert {hit.symbol for hit in file.hits} == {"paint", "feed"}
+    if not offline:
+        (file,) = (await searcher.search(status, "quagga feed animal eat", limit=1)).files
+        assert file.hits[0].symbol == "feed"
+    (file,) = (await searcher.search(status, "okapi", limit=1)).files
+    assert [hit.content for hit in file.hits] == ["import okapi"]  # there is nothing else
+
+
 async def test_reranker_has_one_vote_and_may_fail(settings, pool, embedder, indexer, project):
     status = await indexer.refresh(project)
     down = False

@@ -19,6 +19,7 @@ from .config import CocodeError, Settings
 from .embeddings import Embedder
 from .imports import ImportGraph
 from .indexing import IndexStatus
+from .previews import says_nothing
 from .rerank import Reranker
 
 CANDIDATES = 50  # per search
@@ -46,6 +47,15 @@ WITH words AS MATERIALIZED (
 SELECT id FROM matches JOIN rarity USING (word)
 GROUP BY id ORDER BY sum(weight * times * 2.2 / (times + 1.2)) DESC, id
 LIMIT $3
+"""
+
+_HIT = "id, path, category, language, kind, symbol, signature, start_line, end_line, content"
+_INSTEAD = 3  # pieces shown for a file whose own matches say nothing
+_CLOSEST = f"""
+SELECT {_HIT} FROM (
+    SELECT *, row_number() OVER (PARTITION BY path ORDER BY {{order}}) AS place
+    FROM "{{schema}}".chunks WHERE path = ANY($1) AND symbol <> ''
+) AS pieces WHERE place <= $2 ORDER BY path, place
 """
 
 # The file behind each name of a type. A name that several files define could mean any of them
@@ -130,8 +140,9 @@ class Searcher:
     ) -> Answer:
         """Find up to `limit` files. Without the embedding service, only by words."""
         words = _clean(" ".join([question, *identifiers]))
+        vector = vector or embed(self._embedder, question)
         by_meaning, by_words, graph = await asyncio.gather(
-            self._by_meaning(status, question, vector),  # waits for the embedding service
+            self._by_meaning(status, vector),  # waits for the embedding service
             self._by_words(status, words),
             self._graph(status),
             return_exceptions=True,
@@ -162,6 +173,7 @@ class Searcher:
             hits = await self._rerank(self._reranker, question, hits, about)
 
         files = _best_files(hits, limit)
+        await self._show_code(status, files, None if note else await vector)
         shown = {file.path for file in files}
         for file in files:
             file.imports, file.used_by = graph.neighbours(
@@ -169,12 +181,10 @@ class Searcher:
             )
         return Answer(files, note)
 
-    async def _by_meaning(
-        self, status: IndexStatus, question: str, vector: asyncio.Future[bytes] | None = None
-    ) -> list[int]:
+    async def _by_meaning(self, status: IndexStatus, vector: asyncio.Future[bytes]) -> list[int]:
         rows = await self._pool.fetch(
             f'SELECT id FROM "{status.schema}".chunks ORDER BY embedding <=> $1 LIMIT $2',
-            await (vector or embed(self._embedder, question)),
+            await vector,
             CANDIDATES,
         )
         return [row["id"] for row in rows]
@@ -190,14 +200,34 @@ class Searcher:
 
     async def _load(self, status: IndexStatus, scores: dict[int, float]) -> list[Hit]:
         rows = await self._pool.fetch(
-            f"""
-            SELECT id, path, category, language, kind, symbol, signature, start_line, end_line,
-                   content
-            FROM "{status.schema}".chunks WHERE id = ANY($1::bigint[])
-            """,
+            f'SELECT {_HIT} FROM "{status.schema}".chunks WHERE id = ANY($1::bigint[])',
             list(scores),
         )
         return [Hit(*row, score=scores[row["id"]]) for row in rows]
+
+    async def _show_code(
+        self, status: IndexStatus, files: list[FileResult], vector: bytes | None
+    ) -> None:
+        """Leave out pieces with nothing but imports, which are often found by the file's name.
+
+        A file that has no others shows its functions that are closest to the question instead.
+        """
+        bare = {}
+        for file in files:
+            telling = [hit for hit in file.hits if hit.symbol or not says_nothing(hit.content)]
+            if telling:
+                file.hits = telling
+            else:
+                bare[file.path] = file
+        if not bare:
+            return
+        order = "embedding <=> $3" if vector else "start_line"
+        rows = await self._pool.fetch(
+            _CLOSEST.format(schema=status.schema, order=order),
+            *(list(bare), _INSTEAD, *([vector] if vector else [])),
+        )
+        for path, file in bare.items():
+            file.hits = [Hit(*row) for row in rows if row["path"] == path] or file.hits
 
     def _weight(self, hit: Hit, about: set[str]) -> float:
         """Prefer implementation code, unless the question asks for something else."""

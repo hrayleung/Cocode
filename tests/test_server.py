@@ -131,6 +131,31 @@ def test_matches_are_never_listed_under_another_file():
             assert set(re.findall(r"in_(\d+)", block)) <= {number}
 
 
+def test_listed_code_without_a_name_is_previewed_by_what_it_does():
+    """This used to be the first line, which was often just an import."""
+
+    def listed(hit, question="where is the video saved"):
+        files = [FileResult(f"{n}", [hit]) for n in range(3)]
+        text = render(IndexStatus("s", Path("/p"), 1, 3, 3), files, 5_000, question)
+        return text.split("\n## 2\n")[1]
+
+    nameless = Hit(1, "a", "", "", "text", "", "", 1, 9, "import os\n\ndef save(video):\n  pass")
+    assert listed(nameless) == "- L1-9: `def save(video):`"
+    begins = replace(
+        nameless,
+        kind="function",
+        symbol="run",
+        signature="def run( job )",
+        content="def run(\n  job\n):",
+    )
+    assert listed(begins) == "- L1-9 function run: `def run( job )`"
+    # Further parts of a long function would all look the same
+    continues = replace(begins, content="    wait()\n    video.save()\n    return")
+    assert listed(continues) == "- L1-9 function run: `video.save()`"
+    section = replace(nameless, kind="section", symbol="Saving a video")
+    assert listed(section) == "- L1-9 section Saving a video"
+
+
 def test_swift_files_use_others_without_importing_them():
     def answer(path):
         hit = Hit(1, path, "", "", "function", "f", "", 1, 2, "code")
