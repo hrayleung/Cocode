@@ -28,13 +28,15 @@ from .search import FileResult, Hit, Searcher
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
-Finds code by what it does. Use codebase_retrieval_full when you do not know the names involved: \
-"where are failed payments retried", "how does login work", or to get your bearings in an \
-unfamiliar project. It returns whole functions with file paths and line numbers, and updates its \
-index before every search. When you already know an exact name or string, grep is faster."""
+Start with codebase_retrieval_full when a task or question describes what code does and you do not \
+know yet where that code is: a bug report, "how does login work", "where are failed payments \
+retried". One call returns the functions that matter in full, with file paths and line numbers. \
+Use grep when you already have the exact name or string, or need every occurrence of it."""
 
-_SHOWN_IN_FULL = (3, 2, 2)  # pieces of the first, second and third file; one for the rest
-_LISTED = 5  # further matches named per file
+# Pieces shown in full for the first and second file, which hold the answer 9 times out of 10.
+# The other files are listed: their code would double what the agent has to read.
+_IN_FULL = (3, 2)
+_LISTED = 4  # matches named per file, on top of those
 
 
 class Engine:
@@ -96,7 +98,9 @@ def create_server(engine: Engine) -> MCPServer:
         query: Annotated[
             str,
             Field(
-                min_length=1, max_length=10_000, description="What the code does, in plain words."
+                min_length=1,
+                max_length=10_000,
+                description="What the code does, or the task itself, in plain words.",
             ),
         ],
         path: Annotated[
@@ -112,11 +116,13 @@ def create_server(engine: Engine) -> MCPServer:
             bool, Field(description="Rank tests as high as other code.")
         ] = False,
     ) -> str:
-        """Find code by what it does, when you do not know what it is called.
+        """Find the code behind a task or question, described in plain words.
 
-        Returns whole functions and class outlines, grouped by file, with line numbers and the
-        files each one imports or is used by. The index is brought up to date first, so results
-        match the files on disk. For exact names or strings, use grep instead.
+        The first step when you know what the code does but not where it is, as with a bug report
+        or "how does login work". Searches by meaning and by words at once, so there is no need to
+        guess names. Returns the best functions in full, grouped by file, with line numbers and
+        the files each one imports or is used by. Always matches the files on disk. If you already
+        have an exact name or string, use grep.
         """
         ticks = 0
 
@@ -175,34 +181,40 @@ def _explained():
 
 def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str:
     """Lay out results: the best code in full, the rest by name, within a character budget."""
-    head = f"Searched {status.files} files in {status.root}."
+    parts: list[str] = []
+    left = budget
+
+    def add(text: str) -> bool:
+        """Append text, unless it no longer fits."""
+        nonlocal left
+        if len(text) >= left:
+            return False
+        parts.append(text)
+        left -= len(text) + 1
+        return True
+
+    add(f"Searched {status.files} files in {status.root}.")
     if status.note:
-        head += f"\nNote: {status.note}"
+        add(f"Note: {status.note}")
     if not files:
-        return f"{head}\nNothing matched."
-    parts = [head]
-    left = budget - len(head)
+        add("Nothing matched.")
     for number, file in enumerate(files):
-        links = [
-            f"{label} {', '.join(paths)}"
-            for label, paths in (("imports", file.imports), ("used by", file.used_by))
-            if paths
-        ]
-        block = [f"\n## {file.path}", *([" | ".join(links)] if links else [])]
-        left -= sum(map(len, block))
-        full = _SHOWN_IN_FULL[number] if number < len(_SHOWN_IN_FULL) else 1
-        listed: list[str] = []
+        full = _IN_FULL[number] if number < len(_IN_FULL) else 0
+        add(f"\n## {file.path}")
+        if full and (file.imports or file.used_by):
+            links = (("imports", file.imports), ("used by", file.used_by))
+            add(" | ".join(f"{label} {', '.join(paths)}" for label, paths in links if paths))
+        listed = 0
         for position, hit in enumerate(file.hits):
             code = f"\n{_label(hit)}\n```{hit.language}\n{hit.content}\n```"
-            if position < full and len(code) <= left:
-                block.append(code)
-                left -= len(code)
-            elif len(listed) < _LISTED:
-                listed.append(f"- {_label(hit)}{_hint(hit)}")
-        if listed:
-            block.append("\nAlso matching:\n" + "\n".join(listed))
-            left -= len(block[-1])
-        parts.append("\n".join(block))
+            if position < full and add(code):
+                continue
+            if listed == _LISTED:
+                break
+            if full and not listed:
+                add("\nAlso matching:")
+            add(f"- {_label(hit)}{_hint(hit)}")
+            listed += 1
     return "\n".join(parts)
 
 
@@ -214,7 +226,9 @@ def _label(hit: Hit) -> str:
 
 
 def _hint(hit: Hit) -> str:
-    return f": `{hit.signature}`" if hit.signature else ""
+    """What to expect at a place that is only listed."""
+    line = hit.signature or ("" if hit.symbol else hit.content.strip().split("\n")[0])
+    return f": `{line[:120]}`" if line else ""
 
 
 def main() -> None:

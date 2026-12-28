@@ -4,13 +4,16 @@ import asyncio
 import functools
 import inspect
 import os
+import re
 import sys
 from pathlib import Path
 
 from mcp import Client, StdioServerParameters
 
 from cocode_mcp.config import Settings
-from cocode_mcp.server import Engine, create_server
+from cocode_mcp.indexing import IndexStatus
+from cocode_mcp.search import FileResult, Hit
+from cocode_mcp.server import Engine, create_server, render
 
 
 def with_client(test):
@@ -82,7 +85,29 @@ async def test_output_stays_within_the_budget(client, repo):
         (repo / f"price_{number}.py").write_text(f"def load_price_{number}(item):\n{body}\n")
     _, text = await ask(client, "load the price", repo, top_k=30)
     assert text.count("\n## ") == 30
-    assert 15_000 < len(text) < 23_000
+    assert text.count("```python") == 2 and "Also matching" not in text  # one function per file
+    assert re.search(r"\n## price_\d+\.py\n- L1-61 function load_price_\d+: `def load_price_", text)
+    assert len(text) < 10_000
+
+
+def test_the_limit_is_never_exceeded():
+    def file(number):
+        hits = [
+            Hit(n, "", "", "python", "function", f"f{n}", f"def f{n}()", n, n + 9, "x" * 2_900)
+            for n in range(9)
+        ]
+        return FileResult(f"pkg/file_{number}.py", hits, ["pkg/a.py"] * 4, ["pkg/b.py"] * 4)
+
+    status = IndexStatus("s", Path("/project"), 1, 30, 270, note="Still indexing.")
+    files = [file(number) for number in range(30)]
+    whole = render(status, files, 1_000_000)
+    assert whole.count("```python") == 5
+    for budget in (*range(2_000, len(whole), 487), len(whole)):
+        text = render(status, files, budget)
+        assert len(text) <= budget
+        assert text.startswith(
+            "Searched 30 files in /project.\nNote: Still indexing.\n\n## pkg/file_0"
+        )
 
 
 @with_client
