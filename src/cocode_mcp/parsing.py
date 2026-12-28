@@ -28,6 +28,7 @@ _GRAMMARS = {
     "javascript": ("tree_sitter_javascript", "language"),
     "typescript": ("tree_sitter_typescript", "language_typescript"),
     "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "swift": ("tree_sitter_swift", "language"),
 }
 
 # Syntax node -> kind of symbol.
@@ -50,7 +51,11 @@ _KINDS = {
     "enum_declaration": "enum",
     "class_specifier": "class",  # C++
     "struct_specifier": "class",  # C, C++
+    "protocol_declaration": "interface",  # Swift
+    "init_declaration": "function",
+    "property_declaration": "property",
 }
+_SWIFT_KINDS = {"enum": "enum", "extension": "extension"}  # the others are classes
 
 _JS_DEFINITIONS = """[
     (function_declaration) (generator_function_declaration) (class_declaration)
@@ -72,6 +77,11 @@ _JS_IMPORTS = """
 (call_expression function: (import) arguments: (arguments . (string) @path))
 """
 _C_IMPORTS = "(preproc_include path: [(string_literal) (system_lib_string)] @path)"
+# Files of a Swift module see each other without imports. The types they mention take their place
+_SWIFT_MENTIONS = """
+(type_identifier) @path
+((simple_identifier) @path (#match? @path "^[A-Z]"))
+"""
 
 _DEFINITIONS = {
     "python": "[(function_definition) (class_definition)] @def",
@@ -82,6 +92,11 @@ _DEFINITIONS = {
     "javascript": _JS_DEFINITIONS,
     "typescript": _TS_DEFINITIONS,
     "tsx": _TS_DEFINITIONS,
+    "swift": """[
+        (class_declaration) (protocol_declaration)
+        (function_declaration body: (_)) (init_declaration body: (_))
+        (property_declaration computed_value: (_))
+    ] @def""",
 }
 _IMPORTS = {
     "python": "[(import_statement) (import_from_statement)] @statement",
@@ -92,6 +107,7 @@ _IMPORTS = {
     "javascript": _JS_IMPORTS,
     "typescript": _JS_IMPORTS,
     "tsx": _JS_IMPORTS,
+    "swift": _SWIFT_MENTIONS,
 }
 
 # Nodes that wrap a definition and belong to it: decorators, 'export', 'const', 'template<>'.
@@ -105,7 +121,7 @@ _WRAPPERS = {
 }
 _BARE_DECLARATORS = {"reference_declarator", "parenthesized_declarator", "attributed_declarator"}
 _RUST_TYPES = {"reference_type", "generic_type", "scoped_type_identifier"}
-_COMMENTS = {"comment", "line_comment", "block_comment"}
+_COMMENTS = {"comment", "line_comment", "block_comment", "multiline_comment"}
 _CLASS_LIKE = {
     "class_definition",
     "class_declaration",
@@ -123,7 +139,10 @@ _FUNCTION_LIKE = {
     "method_declaration",
     "arrow_function",
     "function_expression",
+    "init_declaration",
+    "computed_property",
 }
+_SHORT_PROPERTY = 3  # lines. Up to here, a computed property says more in the outline of its type
 
 
 @dataclass
@@ -179,7 +198,7 @@ def _symbols(definitions: list[Node], language: str, filename: str) -> list[Symb
     symbols = []
     for node in definitions:
         name = _name(node)
-        if not name:
+        if not name or _is_short_property(node):
             continue
         outer = _outer(node)
         owner = _owner(node)
@@ -207,6 +226,11 @@ def _name(node: Node) -> str:
     if node.child_by_field_name("declarator"):
         return _declared(node)[1]
     return ""  # struct { int x; } point;
+
+
+def _is_short_property(node: Node) -> bool:
+    body = node.child_by_field_name("computed_value")
+    return body is not None and body.end_point.row - body.start_point.row < _SHORT_PROPERTY
 
 
 def _declared(node: Node) -> tuple[str, str]:
@@ -244,6 +268,8 @@ def _kind(node: Node, name: str) -> str:
     if node.type == "type_spec":
         inner = node.child_by_field_name("type")
         return "interface" if inner and inner.type == "interface_type" else "class"
+    if node.type == "class_declaration" and (kind := node.child_by_field_name("declaration_kind")):
+        return _SWIFT_KINDS.get(_text(kind), "class")
     return _KINDS[node.type]
 
 
@@ -310,10 +336,10 @@ def _signature(node: Node, outer: Node) -> str:
     if body is None:
         text = _text(start).split("{")[0]
     else:
-        # Python's ':' comes before the body and may be followed by a comment
-        colon = next(
-            (c for c in node.children if c.type == ":" and c.end_byte <= body.start_byte), None
-        )
+        # Python's ':' comes before the body and may be followed by a comment. Swift has one too,
+        # before what a type inherits from, but no blocks
+        before = [c for c in node.children if c.end_byte <= body.start_byte]
+        colon = next((c for c in before if c.type == ":" and body.type == "block"), None)
         end = colon.end_byte if colon else body.start_byte
         text = (start.text or b"")[: end - start.start_byte].decode("utf-8", "replace")
     return " ".join(text.split())[:MAX_SIGNATURE].rstrip(" {")

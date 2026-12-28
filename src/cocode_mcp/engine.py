@@ -194,7 +194,9 @@ def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str
         if not add(f"\n## {file.path}"):
             break
         if full and (file.imports or file.used_by):
-            links = (("imports", file.imports), ("used by", file.used_by))
+            # Files of a Swift module see each other without imports
+            uses = "uses" if file.path.endswith(".swift") else "imports"
+            links = ((uses, file.imports), ("used by", file.used_by))
             add(" | ".join(f"{label} {', '.join(paths)}" for label, paths in links if paths))
         listed = 0
         for position, hit in enumerate(file.hits):

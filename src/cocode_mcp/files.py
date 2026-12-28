@@ -41,6 +41,7 @@ AST_LANGUAGES = {
     ".mts": "typescript",
     ".cts": "typescript",
     ".tsx": "tsx",
+    ".swift": "swift",
 }
 
 # Files split as plain text, without symbol names.
@@ -56,7 +57,6 @@ TEXT_LANGUAGES = {
     ".sh": "bash",
     ".sql": "sql",
     ".svelte": "svelte",
-    ".swift": "swift",
     ".toml": "toml",
     ".vue": "vue",
     ".yaml": "yaml",
@@ -98,6 +98,8 @@ _CATEGORY_PATTERNS = {
             r"_spec\.rb$",
             r"Test\.java$",
             r"Tests?\.cs$",
+            r"(?-i:Tests?)\.swift$",  # but not Latest.swift
+            r"(?-i:Tests)/.*\.swift$",
         ),
         "documentation": (
             r"\.(md|mdx|rst)$",

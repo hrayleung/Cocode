@@ -131,6 +131,17 @@ def test_matches_are_never_listed_under_another_file():
             assert set(re.findall(r"in_(\d+)", block)) <= {number}
 
 
+def test_swift_files_use_others_without_importing_them():
+    def answer(path):
+        hit = Hit(1, path, "", "", "function", "f", "", 1, 2, "code")
+        return render(
+            IndexStatus("s", Path("/p"), 1, 1, 1), [FileResult(path, [hit], ["b"], ["c"])], 5_000
+        )
+
+    assert "\nuses b | used by c\n" in answer("a.swift")
+    assert "\nimports b | used by c\n" in answer("a.py")
+
+
 def test_code_with_fences_stays_in_one_block():
     code = 'def f():\n    """Example:\n    ```\n    f()\n    ```\n    """'
     hit = Hit(1, "a.py", "", "python", "function", "f", "", 1, 6, code)

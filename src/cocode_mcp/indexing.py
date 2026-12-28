@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # Raise it when a change in parsing.py or chunking.py should rebuild existing indexes. Unchanged
 # pieces come from the vector cache, so rebuilding is cheap
-CHUNKING_VERSION = 1
+CHUNKING_VERSION = 2
 INDEX_VERSION = 2  # raise it when the tables below change
 
 # Seconds to wait for another session. It usually only looks for changes, or indexes a few edits

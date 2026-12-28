@@ -48,6 +48,13 @@ GROUP BY id ORDER BY sum(weight * times * 2.2 / (times + 1.2)) DESC, id
 LIMIT $3
 """
 
+# The file behind each name of a type. A name that several files define could mean any of them
+_SWIFT_TYPES = """
+SELECT symbol, min(path) FROM "{schema}".chunks
+WHERE language = 'swift' AND kind IN ('class', 'enum', 'interface') AND symbol NOT LIKE '%.%'
+GROUP BY symbol HAVING min(path) = max(path)
+"""
+
 _ABOUT = {
     "test": re.compile(
         r"\b(unit|integration)?tests?\b|\btest(ed|ing)\b|\bpytest\b|\bfixtures?\b", re.I
@@ -216,7 +223,10 @@ class Searcher:
         if graph is None or revision != status.revision or not status.revision:
             rows = await self._pool.fetch(f'SELECT path, imports FROM "{status.schema}".files')
             names = {row["path"]: row["imports"] for row in rows}
-            graph = await asyncio.to_thread(lambda: ImportGraph(names, _go_module(status)))
+            types: dict[str, str] = {}
+            if any(path.endswith(".swift") for path in names):
+                types = dict(await self._pool.fetch(_SWIFT_TYPES.format(schema=status.schema)))
+            graph = await asyncio.to_thread(lambda: ImportGraph(names, _go_module(status), types))
             self._graphs[status.schema] = (status.revision, graph)
         return graph
 

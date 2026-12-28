@@ -1,4 +1,4 @@
-"""Which files import which, worked out from the raw import names stored in the index.
+"""Which files import or use which, worked out from the raw names stored in the index.
 
 This runs after every edit, for all files of the project at once. So paths are plain strings here:
 pathlib would take most of a second for 3,000 files.
@@ -21,8 +21,13 @@ _MAX_PACKAGE_FILES = 8  # a Go import names a folder; link to this many of its f
 class ImportGraph:
     """Links between the files of one repository."""
 
-    def __init__(self, imports: Mapping[str, Sequence[str]], go_module: str = "") -> None:
-        resolver = _Resolver(imports, go_module)
+    def __init__(
+        self,
+        imports: Mapping[str, Sequence[str]],
+        go_module: str = "",
+        swift_types: Mapping[str, str] | None = None,  # name -> the file that defines it
+    ) -> None:
+        resolver = _Resolver(imports, go_module, swift_types or {})
         self.imports: dict[str, set[str]] = {}
         self.used_by: dict[str, set[str]] = defaultdict(set)
         for source, names in imports.items():
@@ -49,9 +54,12 @@ class ImportGraph:
 class _Resolver:
     """Finds the files that imports refer to. Those from outside the repository find nothing."""
 
-    def __init__(self, paths: Collection[str], go_module: str) -> None:
+    def __init__(
+        self, paths: Collection[str], go_module: str, swift_types: Mapping[str, str]
+    ) -> None:
         self._paths = set(paths)
         self._go_module = go_module
+        self._swift_types = swift_types
         self._by_name: dict[str, list[str]] = defaultdict(list)
         self._go_folders: dict[str, list[str]] = defaultdict(list)
         # Name of a Python module or package -> folders that have one of that name
@@ -79,6 +87,8 @@ class _Resolver:
                 find, place = self._go, ""  # means the same everywhere
             case "c" | "cpp":
                 find, place = self._c, source
+            case "swift":
+                find, place = self._swift, ""
             case _:
                 return set()
         found: set[str] = set()
@@ -174,6 +184,9 @@ class _Resolver:
         ]
         nearest = sorted(matches, key=lambda p: -len(posixpath.commonprefix([p, source])))
         return nearest[:1]
+
+    def _swift(self, _place: str, name: str) -> list[str]:
+        return [self._swift_types[name]] if name in self._swift_types else []
 
 
 def _join(folder: str, rest: str) -> str:

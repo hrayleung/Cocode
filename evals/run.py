@@ -32,6 +32,7 @@ REPOS = {
     "scrapy": ("scrapy/scrapy", "4a165508591da164393c448eebc86c9aa48081da"),
     "caddy": ("caddyserver/caddy", "0e8eb41b87ab60803d48cb2a183face3f4e4248e"),
     "core": ("vuejs/core", "86ad0764fd9f7b01cef75b4fc941b03419306bf8"),
+    "kingfisher": ("onevcat/Kingfisher", "21caad71af5d1cb34ab174786e75c864fd2417bd"),
 }
 LIMIT = 8  # files per answer, as in the server
 DATABASE = os.environ.get("COCODE_EVAL_DATABASE_URL", "postgresql://localhost/cocode_evals")
@@ -67,6 +68,8 @@ class Question:
 
     @property
     def group(self) -> str:
+        if self.repo == "kingfisher":  # came later, so the numbers of the others stay comparable
+            return "Swift commits"
         return "written by hand" if self.symbol else "mined from commits"
 
 

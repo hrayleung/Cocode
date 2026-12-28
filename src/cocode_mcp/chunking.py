@@ -17,7 +17,7 @@ from cocoindex.ops.text import RecursiveSplitter
 from .files import AST_LANGUAGES, LANGUAGES
 from .parsing import Symbol, read_code
 
-_CONTAINERS = {"class", "interface", "enum", "type"}
+_CONTAINERS = {"class", "interface", "enum", "type", "extension"}
 _MIN_RUN = 40  # smaller scraps of module-level code are gathered into one chunk
 _MIN_SECTION = 400  # shorter documentation sections are joined with the next one
 

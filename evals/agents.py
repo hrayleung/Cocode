@@ -103,7 +103,7 @@ async def main() -> None:
     parser.add_argument("--folder", type=Path, default=FOLDER)
     arguments = parser.parse_args()
 
-    mined = [q for q in questions(list(REPOS)) if q.held_out and not q.symbol]
+    mined = [q for q in questions(list(REPOS)) if q.held_out and q.group == "mined from commits"]
     tasks = [q for repo in REPOS for q in [q for q in mined if q.repo == repo][: arguments.limit]]
     slots = asyncio.Semaphore(6)
 
