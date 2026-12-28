@@ -126,7 +126,7 @@ def retry_failed_payments(now):
 | `google` (default) | `gemini-embedding-2` | `GOOGLE_API_KEY` | $0.20 | 0.80 |
 | `mistral` | `codestral-embed` | `MISTRAL_API_KEY` | $0.15 | 0.80 |
 | `cohere` | `embed-v5.0-pro` | `COHERE_API_KEY` | $0.12 | 0.78 |
-| `openai` | `text-embedding-3-large` | `OPENAI_API_KEY` | $0.13 | not measured |
+| `openai` | `text-embedding-3-small` | `OPENAI_API_KEY` | $0.02 | 0.80 |
 
 The differences are within the margin of error, so choose by price and terms. With Google, indexing
 costs about $0.05 per million characters of code: 17 cents for Scrapy (460 files), $1.20 for Django

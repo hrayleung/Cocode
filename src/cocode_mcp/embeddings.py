@@ -111,8 +111,8 @@ PROVIDERS = {
     "openai": Provider(
         label="OpenAI",
         key_names=("OPENAI_API_KEY",),
-        model="text-embedding-3-large",
-        dimensions=1024,
+        model="text-embedding-3-small",
+        dimensions=768,
         url="https://api.openai.com/v1/embeddings",
         header="Authorization",
         body=lambda model, dimensions, texts, _query: {

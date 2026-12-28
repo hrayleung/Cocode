@@ -66,8 +66,12 @@ MRR, averaged over the three sets:
 | Mistral `codestral-embed` | 1,024 (default) | 0.80 |
 | | 3,072 | 0.81 |
 | Cohere `embed-v5.0-pro` | 1,024 (default) | 0.78 |
+| OpenAI `text-embedding-3-small` | 768 (default) | 0.80 |
+| | 1,536 | 0.80 |
+| OpenAI `text-embedding-3-large` | 1,024 | 0.79 |
 
-None of these differences is larger than the margin of error. OpenAI was not measured.
+None of these differences is larger than the margin of error. OpenAI's small model costs less than a
+sixth of the large one, so it is the default for that service.
 
 ### What was tuned
 
