@@ -99,16 +99,28 @@ the sets from 0.82 to 0.84.
 
 ### Speed
 
-Django: 3,025 files, 43,197 pieces, on a laptop with an Apple M2 Pro, without the time the embedding
+Django: 3,025 files, 43,199 pieces, on a laptop with an Apple M2 Pro, without the time the embedding
 service takes.
 
 | | |
 |---|---|
-| First index | 22 s |
-| First check for changes in a session | 0.6 s |
-| Later checks | 0.1 s |
-| Update after one file was edited | 0.6 s |
-| Search | 31 ms, 95% under 101 ms |
+| First index | 5.0 s |
+| Rebuilding it with vectors from the cache | 3.7 s |
+| Checking for changes | 0.1 s |
+| Update after one file was edited | 0.2 s |
+| Search | 30 ms, 95% under 108 ms |
+| From an edit to the answer, if the service takes 0.43 s per request | 0.8 s |
+
+Where the time went before, and what was not worth it:
+
+- **Vectors as text.** CocoIndex's connector for PostgreSQL writes them number by number, which took
+  12 of 22 seconds. As binary, all vectors of Django take half a second.
+- **Working out who imports what.** This took 0.9 s after every edit, most of it in `pathlib`. With
+  plain strings it takes 0.06 s.
+- **Rewriting our own code in C.** Reading and splitting all of Django takes 2.5 s, and 1.7 s of that
+  is spent in tree-sitter, which is C already. So this would save less than a second, once.
+- **More requests at once.** Google embedded 239 pieces per second with 4 requests at a time and 164
+  with 8. With 16, half of them failed. Other connections may allow more.
 
 ## The agent
 

@@ -9,7 +9,8 @@ what anything is called.
 - **Meaning and words together.** Vector search finds what you mean, BM25 finds what you name.
 - **Always current.** Every search first picks up edits, new files, deletions and branch switches.
   Only changed functions are sent to the embedding service.
-- **Nothing to compile.** Python, PostgreSQL and one API key.
+- **Light.** A server that waits for questions takes 7 MB of memory. There is nothing to compile, you
+  only need Python, PostgreSQL and an API key.
 
 ## Does it help?
 
@@ -66,10 +67,11 @@ mkdir -p ~/.cocode && echo "GOOGLE_API_KEY=your-key" >> ~/.cocode/.env
 > **Your code is sent to the service you choose.** On Google's free tier, Google may use it to
 > improve its products. On the paid tier it does not. Check this before you index private code.
 
-**3. Your agent.** For Claude Code:
+**3. Cocode itself**, with [uv](https://docs.astral.sh/uv/), and your agent. For Claude Code:
 
 ```bash
-claude mcp add --scope user cocode -- uvx --from cocode-mcp cocode
+uv tool install cocode-mcp
+claude mcp add --scope user cocode -- cocode
 ```
 
 For other clients, add this to their MCP configuration:
@@ -77,10 +79,14 @@ For other clients, add this to their MCP configuration:
 ```json
 {
   "mcpServers": {
-    "cocode": { "command": "uvx", "args": ["--from", "cocode-mcp", "cocode"] }
+    "cocode": { "command": "cocode" }
   }
 }
 ```
+
+If a client cannot find the command, give it the full path that `which cocode` prints. Without
+installing, `uvx --from cocode-mcp cocode` works as well, but keeps a second process with 32 MB in
+every session.
 
 The first search in a project builds its index: a few seconds for 100 files, a few minutes for
 several thousand. If it takes longer than 50 seconds, the agent gets what is ready so far, and the
@@ -137,7 +143,8 @@ switches to another service by itself, because vectors of different models canno
 
 ## Settings
 
-Put them in `~/.cocode/.env`, or in the environment, which wins.
+Put them in `~/.cocode/.env`, or in the environment, which wins. A key that a shell profile exports
+is used even if the file has a newer one.
 [.env.example](.env.example) lists all of them with their defaults. The ones you may need:
 
 | | |
@@ -161,8 +168,7 @@ several repositories can be searched as a whole.
 ## How it works
 
 1. **Changes.** [CocoIndex](https://cocoindex.io) keeps track of every file and processes only what
-   is new, changed or gone. Checking 3,000 unchanged files takes 0.1 s, and updating the index after
-   an edit 0.6 s.
+   is new, changed or gone. It is only loaded if there is something to do.
 2. **Pieces.** Each function becomes one piece, and each class an outline of its methods. The code
    in between, such as imports and constants, becomes pieces too.
 3. **Storage.** Pieces, vectors and a word index live in PostgreSQL, in one schema per project.
@@ -172,8 +178,19 @@ several repositories can be searched as a whole.
    docs and configuration count less, unless the question is about them.
 5. **Answer.** A file with several good matches ranks above one with a single match.
 
-A search takes about 30 ms on Django's 43,000 pieces, plus 0.4 s for the embedding service to read
-the question.
+## What it takes
+
+Measured with Django (3,025 files, 43,199 pieces) on a laptop with an Apple M2 Pro:
+
+| | |
+|---|---|
+| A server that waits for questions | 7 MB of memory, ready in 0.03 s |
+| The same after some questions | 40 MB, or 75 MB if it built the index. Given back after five quiet minutes |
+| Checking all files for changes | 0.1 s |
+| Updating the index after an edit | 0.2 s |
+| Building the index | 5 s and 150 MB of memory, plus the time of the embedding service |
+| An answer | About 0.1 s longer than the embedding service takes for the question, which is often 0.4 s |
+| Disk space | 108 MB for cocode, mostly CocoIndex and NumPy, and 210 MB for the index |
 
 ## Upgrading from 0.1
 
