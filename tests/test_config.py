@@ -1,8 +1,10 @@
 """Settings come from the environment, then from .env files, and mistakes are explained."""
 
+import os
+
 import pytest
 
-from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.config import CocodeError, Settings, api_key, overruled_key
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +22,25 @@ def test_the_environment_wins_over_the_file(monkeypatch, tmp_path):
     monkeypatch.setenv("EMBEDDING_PROVIDER", " Cohere ")
     settings = Settings.from_env()
     assert (settings.embedding_provider, settings.output_chars) == ("cohere", 9_000)
+
+
+@pytest.mark.parametrize("exported", ["old-key", ""])
+def test_a_key_that_is_not_the_one_in_the_file(monkeypatch, tmp_path, exported):
+    """Somebody edits .env, but a shell profile still exports the key from last year."""
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / ".env").write_text("OPENAI_API_KEY=new-key\n")
+    monkeypatch.setenv("OPENAI_API_KEY", exported)
+    Settings.from_env()
+    assert api_key("OPENAI_API_KEY") == exported
+    hint = overruled_key("OPENAI_API_KEY")
+    assert f"The OPENAI_API_KEY in {tmp_path / 'home' / '.env'} is not used" in hint
+    assert "old-key" not in hint and "new-key" not in hint
+
+    monkeypatch.setenv("OPENAI_API_KEY", "new-key")
+    assert overruled_key("OPENAI_API_KEY", "GOOGLE_API_KEY") == ""
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert (api_key("OPENAI_API_KEY"), overruled_key("OPENAI_API_KEY")) == ("new-key", "")
+    assert "OPENAI_API_KEY" not in os.environ  # it would be passed on to git
 
 
 def test_other_projects_are_not_asked(tmp_path, monkeypatch):

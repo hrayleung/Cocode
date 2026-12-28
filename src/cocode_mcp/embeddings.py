@@ -17,7 +17,7 @@ import httpx2
 import numpy as np
 from numpy.typing import NDArray
 
-from .config import CocodeError, Settings, api_key
+from .config import CocodeError, Settings, api_key, overruled_key
 
 Vector = NDArray[np.float32]
 
@@ -186,7 +186,7 @@ class Embedder:
             raise CocodeError(
                 f"No API key for {provider.label}. Set {' or '.join(provider.key_names)} in the "
                 f"environment or in {settings.home / '.env'}, or choose another "
-                "EMBEDDING_PROVIDER."
+                f"EMBEDDING_PROVIDER.{overruled_key(*provider.key_names)}"
             )
         return cls(provider, key, settings.embedding_model, settings.embedding_dimensions)
 
@@ -304,11 +304,14 @@ class Embedder:
         stated = re.search(r'"message":\s*"((?:[^"\\]|\\.)+)"', text)
         message = re.sub(r"\s+", " ", stated[1] if stated else text)[:300]
         if _is_key_error(reply):
-            return LastingError(f"{label} rejected the API key. Check {names}. {message}")
+            return LastingError(
+                f"{label} rejected the API key. Correct {names} and restart cocode."
+                f"{overruled_key(*self._provider.key_names)} {message}"
+            )
         if _is_out_of_credit(reply):
             return LastingError(
                 f"The {label} account behind {names} has no credit left. Add credit, or choose "
-                "another EMBEDDING_PROVIDER."
+                f"another EMBEDDING_PROVIDER.{overruled_key(*self._provider.key_names)}"
             )
         if reply.status_code == 429:
             return LastingError(

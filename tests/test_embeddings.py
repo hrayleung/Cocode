@@ -198,7 +198,7 @@ def test_keys_with_stray_characters(monkeypatch, value, problem):
 async def test_the_provider_explains_a_refused_key():
     message = "Generative Language API has not been used in project 1. Enable it for secret."
     embedder = google(lambda _: httpx2.Response(403, json={"error": {"message": message}}))
-    with pytest.raises(LastingError, match=r"Check .*KEY\. Generative .* Enable it for \.\.\.\."):
+    with pytest.raises(LastingError, match=r"KEY and restart cocode\. Gen.* for \.\.\.\."):
         await embedder.documents(["a"])
 
 
@@ -211,7 +211,7 @@ async def test_a_rejected_key_stops_everything_at_once():
 
     embedder = google(handler)
     for _ in range(5):
-        with pytest.raises(CocodeError, match="Google rejected the API key. Check GOOGLE_API_KEY"):
+        with pytest.raises(CocodeError, match="Google rejected the API key. Correct GOOGLE_API"):
             await embedder.documents(["a", "b"])
     assert len(calls) == 1
 
