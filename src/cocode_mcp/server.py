@@ -22,7 +22,10 @@ INSTRUCTIONS = """\
 Start with codebase_retrieval_full when a task or question describes what code does and you do not \
 know yet where that code is: a bug report, "how does login work", "where are failed payments \
 retried". One call returns the functions that matter in full, with file paths and line numbers. \
-Use grep when you already have the exact name or string, or need every occurrence of it."""
+Ask about one thing per call. To follow something through several steps, such as a file that is \
+downloaded, stored and shown, make one call per step, all at once: a single question about \
+everything mostly finds its main topic. Use grep when you already have the exact name or string, \
+or need every occurrence of it."""
 
 _PATH = {
     "type": "string",
@@ -40,7 +43,9 @@ The first step when you know what the code does but not where it is, as with a b
 does login work". Searches by meaning and by words at once, so there is no need to guess names. \
 Returns the best functions in full, grouped by file, with line numbers and the files each one \
 imports or is used by. Always matches the files on disk. If you already have an exact name or \
-string, use grep.""",
+string, use grep.
+
+Finds one thing at a time. For something with several steps, make a call per step, all at once.""",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -48,7 +53,8 @@ string, use grep.""",
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 10_000,
-                    "description": "What the code does, or the task itself, in plain words.",
+                    "description": "What the code does, or the task itself, in plain words. One "
+                    "topic or step, not a list of them.",
                 },
                 "path": _PATH,
                 "top_k": {
