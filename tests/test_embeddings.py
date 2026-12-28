@@ -128,10 +128,27 @@ async def test_a_wrong_setting_does_not_cause_a_request_per_text():
         return httpx2.Response(400, json={"error": {"message": "no such setting"}})
 
     embedder = google(handler)
-    for _ in range(100):  # what happens when every batch was halved down to single texts
-        with pytest.raises(CocodeError, match="no such setting"):
+    for _ in range(100):  # a batch that is refused is halved, down to single texts
+        with pytest.raises(LastingError, match="no such setting"):
             await embedder.documents(["a"])
-    assert len(calls) == 5 and isinstance(embedder.failure, LastingError)
+    assert len(calls) == 2  # the text, and a harmless one to find out what the problem is
+
+
+async def test_bad_texts_do_not_count_against_the_settings():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if b"bad" in request.content:
+            return httpx2.Response(400, json={"error": {"message": "too long"}})
+        return google_reply(request)
+
+    embedder = google(handler)
+    for _ in range(20):  # even if a new project begins with them
+        with pytest.raises(CocodeError, match="too long"):
+            await embedder.documents(["bad"])
+    assert embedder.failure is None and len(calls) == 21
+    assert len(await embedder.documents(["good"])) == 1
 
 
 async def test_an_outage_ends_with_the_right_error():

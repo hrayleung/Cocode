@@ -26,7 +26,6 @@ Vector = NDArray[np.float32]
 _PATIENCE_INDEXING = (6, 60, 60)
 _PATIENCE_QUESTION = (2, 10, 2)
 _ATTEMPTS_OFFLINE = 3
-_REFUSALS = 5  # single texts refused in a row before the settings are to blame, not the texts
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 _MAX_CONCURRENT = 4
 
@@ -172,7 +171,7 @@ class Embedder:
         # Set while indexing by the first lasting error, so that the remaining files fail at once
         self.failure: CocodeError | None = None
         self.trouble = ""  # why a request is being repeated right now
-        self._refused = 0
+        self._proven = False  # whether these settings have ever worked
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Embedder:
@@ -195,6 +194,11 @@ class Embedder:
         """The exact text sent for a piece of code."""
         return self._provider.document.format(title=title, text=text)
 
+    def begin(self, *, proven: bool) -> None:
+        """Prepare for another round of indexing. proven: these settings have worked before."""
+        self.failure = None
+        self._proven = self._proven or proven
+
     def batches(self, texts: Sequence[str]) -> Iterator[list[str]]:
         """Split texts into groups that fit into one request each."""
         batch: list[str] = []
@@ -212,7 +216,7 @@ class Embedder:
     async def documents(self, batch: Sequence[str]) -> Vector:
         """Embed one batch of texts made by document(). Returns one row per text, in order.
 
-        A plain CocodeError means that one of the texts may be the problem.
+        A plain CocodeError means that one of the texts is the problem.
         """
         if self.failure:
             raise self.failure
@@ -221,14 +225,21 @@ class Embedder:
         except LastingError as error:
             self.failure = error
             raise
-        except CocodeError as error:
-            self._refused += len(batch) == 1
-            if self._refused >= _REFUSALS:
-                self.failure = LastingError(str(error))
-                raise self.failure from error
+        except CocodeError:
+            if not self._proven:
+                await self._check_settings()
             raise
-        self._refused = 0
+        self._proven = True
         return vectors
+
+    async def _check_settings(self) -> None:
+        """Find out whether a refusal is about the text, or would repeat for every text."""
+        try:
+            await self._request(["print('hello')"], query=False)
+        except CocodeError as error:
+            self.failure = LastingError(str(error))
+            raise self.failure from error
+        self._proven = True
 
     async def query(self, text: str) -> Vector:
         """Embed a question. Recent questions are remembered."""

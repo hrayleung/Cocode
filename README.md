@@ -155,7 +155,8 @@ Svelte, Vue, TOML and YAML are split at blank lines, and Markdown by heading.
 
 **What Git ignores is never read or sent.** Cocode asks Git itself which files those are, so your
 global rules count too. In folders outside Git, it follows their `.gitignore` files. Also skipped are
-dependencies, build output that Git does not track, links, and files over 500 KB.
+dependencies, build output that Git does not track, links, and files over 500 KB. A folder that holds
+several repositories can be searched as a whole.
 
 ## How it works
 

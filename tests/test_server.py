@@ -219,7 +219,7 @@ async def test_tidying_up_is_no_reason_to_fail(settings, embedder, repo, monkeyp
     async def fail(_self):
         raise PermissionError(13, "not allowed")
 
-    monkeypatch.setattr("cocode_mcp.indexing.Indexer.forget_deleted_projects", fail)
+    monkeypatch.setattr("cocode_mcp.indexing.Indexer.forget_old_projects", fail)
     async with Client(create_server(Engine(settings, embedder)), raise_exceptions=True) as client:
         assert (await ask(client, "price", repo))[0] is False
 

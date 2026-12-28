@@ -195,3 +195,9 @@ def test_every_language_splits_a_long_file(suffix):
     chunks = chunk_file(f"a{suffix}", text, 1_000)
     assert len(chunks) > 5 and max(len(chunk.content) for chunk in chunks) <= 1_000
     assert (chunks[0].start_line, chunks[-1].end_line) == (1, 599)
+
+
+def test_a_class_on_a_single_line_stays_whole():
+    text = "struct Node { int value; Node(int v) : value(v) {} };\n"
+    first = chunk_file("a.cpp", text, 3_000)[0]
+    assert (first.kind, first.symbol, first.content) == ("class", "Node", text.strip())

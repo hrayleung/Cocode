@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
@@ -13,6 +14,8 @@ from pathlib import Path, PurePath
 from pathspec import GitIgnoreSpec
 
 from .config import CocodeError
+
+logger = logging.getLogger(__name__)
 
 # Files parsed into functions, classes and imports.
 AST_LANGUAGES = {
@@ -61,8 +64,8 @@ LANGUAGES = AST_LANGUAGES | TEXT_LANGUAGES
 
 # Folders that are never searched: version control, dependencies and bundles.
 _NEVER = frozenset({".git", ".svn", ".hg", "node_modules", "vendor", "dist"})
-# Folders with build output and caches. If Git tracks one, it is ordinary source code that happens
-# to have such a name: Next.js keeps its compiler in "build", and CPython has a module "venv".
+# Folders with build output and caches. If Git tracks files in one, it is ordinary source code that
+# happens to have such a name: Next.js keeps its compiler in "build", CPython has a module "venv".
 _UNLESS_TRACKED = frozenset(
     {
         *("target", "build", "out", "__pycache__", ".next", ".eggs"),
@@ -128,14 +131,15 @@ def list_files(root: Path, max_bytes: int) -> dict[str, Stamp]:
     that are listed anyway, or out of the project.
     """
     in_git = any(os.path.exists(folder / ".git") for folder in (root, *root.parents))
+    listed = list(_git_files(root) if in_git else _plain_files(root))
+    source = {folder for path, tracked in listed if tracked for folder in _output_folders(path)}
     found: dict[str, Stamp] = {}
-    for path, tracked in _git_files(root) if in_git else _plain_files(root):
-        folders = path.split("/")[:-1]
+    for path, _ in listed:
         if (
             os.path.splitext(path)[1].lower() not in LANGUAGES
             or path.endswith(_GENERATED)
-            or not _NEVER.isdisjoint(folders)
-            or not (tracked or _UNLESS_TRACKED.isdisjoint(folders))
+            or not _NEVER.isdisjoint(path.split("/")[:-1])
+            or not source.issuperset(_output_folders(path))
         ):
             continue
         try:
@@ -143,9 +147,16 @@ def list_files(root: Path, max_bytes: int) -> dict[str, Stamp]:
             status = os.lstat(root / path)
         except (OSError, UnicodeEncodeError):  # OSError: tracked by Git, but deleted
             continue
-        if stat.S_ISREG(status.st_mode) and status.st_size <= max_bytes:
+        plain = stat.S_ISREG(status.st_mode) and status.st_size <= max_bytes
+        if plain and os.access(root / path, os.R_OK):
             found[path] = (status.st_mtime_ns, status.st_ctime_ns, status.st_size)
     return found
+
+
+def _output_folders(path: str) -> list[str]:
+    """The folders above a file that are named like build output."""
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[: i + 1]) for i, part in enumerate(parts) if part in _UNLESS_TRACKED]
 
 
 def _git_files(root: Path, inside: str = "") -> Iterator[tuple[str, bool]]:
@@ -170,26 +181,38 @@ def _git_files(root: Path, inside: str = "") -> Iterator[tuple[str, bool]]:
         path = inside + os.fsdecode(name)
         if details.startswith(b"160000") or path.endswith("/"):  # a repository of its own
             path = path.rstrip("/")
-            if _is_separate_project(root / path):
-                yield from _git_files(root, f"{path}/")
+            if _belongs_to_project(root / path):
+                yield from _nested_files(root, f"{path}/")
         else:
             yield path, tracked
 
 
-def _is_separate_project(folder: Path) -> bool:
-    """Whether a repository inside another one is worth searching with it.
+def _nested_files(root: Path, inside: str) -> Iterator[tuple[str, bool]]:
+    """Files of a repository inside the project. Without it, the rest can still be searched."""
+    try:
+        yield from _git_files(root, inside)
+    except CocodeError as error:  # such as a worktree whose main repository was deleted
+        logger.warning("Left out. %s", error)
+
+
+def _belongs_to_project(folder: Path) -> bool:
+    """Whether a repository inside another one is searched with it.
 
     Not if it is a submodule that was never fetched, or a worktree, which is a copy of a project.
     """
     marker = folder / ".git"
     try:
-        return marker.is_dir() or "/worktrees/" not in marker.read_text()
+        # Submodules of a worktree have a path that goes on after the name of the worktree
+        return marker.is_dir() or not re.search(r"/worktrees/[^/]+\s*$", marker.read_text())
     except (OSError, UnicodeDecodeError):
         return False
 
 
 def _plain_files(root: Path) -> Iterator[tuple[str, bool]]:
-    """Files of a folder outside Git, without those its .gitignore files name."""
+    """Files of a folder outside Git, without those its .gitignore files name.
+
+    It may hold repositories, for which Git is asked.
+    """
     rules: dict[str, GitIgnoreSpec] = {}
 
     def ignored(path: str) -> bool:
@@ -212,13 +235,26 @@ def _plain_files(root: Path) -> Iterator[tuple[str, bool]]:
                 entries = list(found)
             if any(entry.name == ".gitignore" for entry in entries):
                 text = (root / folder / ".gitignore").read_text("utf-8-sig", errors="replace")
-                rules[folder] = GitIgnoreSpec.from_lines(text.splitlines())
+                rules[folder] = GitIgnoreSpec.from_lines(filter(_is_rule, text.splitlines()))
         except OSError:
             continue
         for entry in entries:
             path = folder + entry.name
             if entry.is_dir(follow_symlinks=False):
-                if entry.name not in _NEVER | _UNLESS_TRACKED and not ignored(f"{path}/"):
+                if entry.name in _NEVER | _UNLESS_TRACKED or ignored(f"{path}/"):
+                    continue
+                if os.path.exists(root / path / ".git"):
+                    yield from _nested_files(root, f"{path}/")
+                else:
                     folders.append(f"{path}/")
             elif not ignored(path):
                 yield path, False
+
+
+def _is_rule(line: str) -> bool:
+    """Git skips lines that make no sense, such as a lone '!'."""
+    try:
+        GitIgnoreSpec.from_lines([line])
+    except ValueError:
+        return False
+    return True

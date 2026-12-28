@@ -56,8 +56,8 @@ EMBEDDER = coco.ContextKey[Embedder]("cocode/embedder")
 VECTORS = coco.ContextKey[VectorCache]("cocode/vectors")
 FAILURES = coco.ContextKey[list[BaseException]]("cocode/failures")
 
-# Reading and parsing would hold up other questions for seconds if a file is large
-_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cocode-reader")
+# Parsing would hold up other questions for seconds if a file is large
+_parser = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cocode-parser")
 
 
 # --- What CocoIndex runs ----------------------------------------------------------------------
@@ -113,17 +113,21 @@ async def _embed(texts: list[str], vectors: VectorCache) -> list[NDArray[np.floa
         raise coco.RetryWithSmallerBatch() from error
 
 
-def _read(root: Path, path: str, max_chars: int) -> tuple[list[Chunk], list[str]] | None:
-    """The pieces and imports of a file, or None if there is nothing to read."""
+def _read(file: Path) -> str | None:
+    """The text of a file, or None if there is none. Any other error is worth another try."""
     try:
-        data = (root / path).read_bytes()
-    except OSError:  # deleted a moment ago, or not ours to read
+        data = file.read_bytes()
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):  # changed a moment ago
         return None
     wide = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     text = data.decode("utf-16" if wide else "utf-8-sig", errors="replace")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
     if "\0" in text:  # binary data behind a source extension, such as .ts video
         return None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _parse(path: str, text: str, max_chars: int) -> tuple[list[Chunk], list[str]]:
+    """The pieces and imports of a file."""
     language = get_language_from_file(path)
     imports = extract_imports_ast(text, language) if language else []
     return chunk_file(path, text, max_chars), imports
@@ -138,10 +142,12 @@ async def _index_file(
 ) -> None:
     path = file[0]
     embedder, vectors, root = (coco.use_context(key) for key in (EMBEDDER, VECTORS, ROOT))
-    found = await asyncio.get_running_loop().run_in_executor(_reader, _read, root, path, max_chars)
-    if found is None:
+    text = await asyncio.to_thread(_read, root / path)
+    if text is None:
         return
-    pieces, imports = found
+    pieces, imports = await asyncio.get_running_loop().run_in_executor(
+        _parser, _parse, path, text, max_chars
+    )
     language = LANGUAGES[Path(path).suffix.lower()]
     category = categorize_file(path)
     files.declare_row(row=FileRow(path, language, category, imports))
@@ -297,23 +303,25 @@ class Indexer:
             project.status = None
             return await self._drop(project)
 
-    async def forget_deleted_projects(self) -> None:
-        """Remove the indexes of folders that are gone, such as finished worktrees.
+    async def forget_old_projects(self) -> None:
+        """Remove indexes that nobody needs any more. Another search would rebuild them for free.
 
-        Only those with records on this computer: others may share the database.
+        That is after a day if the folder is gone, such as a finished worktree, and after a month
+        without use for all others, such as those of containers that no longer exist.
         """
         rows = await self._pool.fetch(
-            "SELECT schema_name, path FROM cocode.indexes "
-            "WHERE updated_at < now() - interval '1 day'"
+            "SELECT schema_name, path, updated_at < now() - interval '30 days' AS unused "
+            "FROM cocode.indexes WHERE updated_at < now() - interval '1 day'"
         )
         for row in rows:
             project = _Project(Path(row["path"]), row["schema_name"])
-            if self._is_gone(project):
+            if row["unused"] or self._is_gone(project):
                 async with self._exclusive(project, 0.01) as mine:
                     if mine:
                         await self._drop(project)
 
     def _is_gone(self, project: _Project) -> bool:
+        # Other computers may share the database. Only this one's records are kept in its folder
         return os.path.exists(self._folder(project)) and not os.path.lexists(project.root)
 
     async def close(self) -> None:
@@ -374,7 +382,11 @@ class Indexer:
         # left for the work itself. The lock ends with the connection, even if this process dies
         connection = await open_connection(self._settings.database_url)
         try:
-            await connection.execute(f"SET lock_timeout = {round((wait or 0) * 1000)}")
+            # It says nothing for minutes while an index is built, and must not be dropped for that
+            await connection.execute(
+                "SET idle_session_timeout = 0; SET tcp_keepalives_idle = 60; "
+                f"SET lock_timeout = {round((wait or 0) * 1000)}"
+            )
             try:
                 await connection.execute("SELECT pg_advisory_lock($1)", key)
                 held = True
@@ -388,12 +400,13 @@ class Indexer:
         """Start over if CocoIndex's records do not match the database."""
         folder = self._folder(project)
         id_file = folder / "id"
-        row = await self._pool.fetchrow(
-            "SELECT fingerprint, state_id FROM cocode.indexes WHERE schema_name = $1",
+        state = await self._pool.fetchval(
+            "SELECT state_id FROM cocode.indexes WHERE schema_name = $1 AND fingerprint = $2 "
+            "AND to_regclass(format('%I.chunks', schema_name)) IS NOT NULL",
             project.schema,
+            self._fingerprint,
         )
-        on_disk = id_file.read_text() if id_file.exists() else ""
-        if row and row["fingerprint"] == self._fingerprint and row["state_id"] == on_disk:
+        if state and id_file.exists() and state == id_file.read_text():
             return
         await self._drop(project)
         folder.mkdir(parents=True)
@@ -422,7 +435,7 @@ class Indexer:
             "UPDATE cocode.indexes SET revision = 0 WHERE schema_name = $1", project.schema
         )
         project.done = 0
-        self._embedder.failure = None
+        self._embedder.begin(proven=bool(before and before.chunks))
         failures: list[BaseException] = []
         context = coco.ContextProvider()
         context.provide(ROOT, project.root)
@@ -483,7 +496,8 @@ class Indexer:
         """The last recorded state, if it was built with the current model and format."""
         row = await self._pool.fetchrow(
             "SELECT revision, files, chunks FROM cocode.indexes "
-            "WHERE schema_name = $1 AND fingerprint = $2",
+            "WHERE schema_name = $1 AND fingerprint = $2 "
+            "AND to_regclass(format('%I.chunks', schema_name)) IS NOT NULL",
             project.schema,
             self._fingerprint,
         )
@@ -507,10 +521,12 @@ class Indexer:
         return IndexStatus(project.schema, project.root, 0, files, chunks, note)
 
     async def _drop(self, project: _Project) -> bool:
-        await self._pool.execute(f'DROP SCHEMA IF EXISTS "{project.schema}" CASCADE')
-        removed = await self._pool.fetchval(
-            "DELETE FROM cocode.indexes WHERE schema_name = $1 RETURNING true", project.schema
-        )
+        # All or nothing: a record without its tables would keep the index from being rebuilt
+        async with self._pool.acquire() as connection, connection.transaction():
+            removed = await connection.fetchval(
+                "DELETE FROM cocode.indexes WHERE schema_name = $1 RETURNING true", project.schema
+            )
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{project.schema}" CASCADE')
         shutil.rmtree(self._folder(project), ignore_errors=True)
         return bool(removed)
 

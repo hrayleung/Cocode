@@ -16,6 +16,7 @@ from pgvector.asyncpg import register_vector
 from .config import CocodeError
 
 _SETUP_LOCK = 0x636F636F  # any fixed number: stops two sessions creating the tables at once
+_SETUP_VERSION = "1"  # raise when the statements below change. They run again on every database
 
 _SETUP = r"""
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -45,7 +46,6 @@ RETURN regexp_replace(regexp_replace(regexp_replace(regexp_replace(source,
     '([[:alpha:]])([0-9])', '\1 \2', 'g'),
     '[^[:alnum:]]+', ' ', 'g');
 
--- Last, so that its presence means that all of this exists
 CREATE TABLE IF NOT EXISTS cocode.embedding_cache (
     key bytea PRIMARY KEY,
     embedding halfvec NOT NULL,
@@ -84,10 +84,12 @@ async def _prepare_connection(connection: asyncpg.Connection) -> None:
 
     They can also go missing later, when somebody replaces the database under a running server.
     """
-    if not await connection.fetchval("SELECT to_regclass('cocode.embedding_cache')"):
+    done = "SELECT obj_description(to_regnamespace('cocode')::oid, 'pg_namespace')"
+    if await connection.fetchval(done) != _SETUP_VERSION:
         await connection.execute("SELECT pg_advisory_lock($1)", _SETUP_LOCK)
         try:
             await connection.execute(_SETUP)
+            await connection.execute(f"COMMENT ON SCHEMA cocode IS '{_SETUP_VERSION}'")
         except asyncpg.UndefinedObjectError as error:
             raise CocodeError(
                 "The database has a version of pgvector that is too old. Version 0.7 or newer is "
@@ -147,7 +149,9 @@ def _connection_error(url: str, error: Exception) -> CocodeError:
             f"PostgreSQL at {place} refused the login. Check COCOINDEX_DATABASE_URL."
         )
     refused = f"[Errno {errno.ECONNREFUSED}]"  # one error stands for all addresses of a host
-    if isinstance(error, ConnectionRefusedError | FileNotFoundError) or refused in str(error):
+    # A missing socket has no file name, unlike a missing certificate
+    missing = isinstance(error, FileNotFoundError) and not error.filename
+    if missing or isinstance(error, ConnectionRefusedError) or refused in str(error):
         start = (
             " Start it with: brew services start postgresql@18" if sys.platform == "darwin" else ""
         )

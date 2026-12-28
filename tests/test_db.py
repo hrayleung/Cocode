@@ -41,6 +41,8 @@ async def test_the_password_is_never_shown(password):
         (ssl.SSLError(1, "certificate verify failed"), "Could not connect .*certificate verify"),
         (TimeoutError(), "Could not connect .*TimeoutError"),
         (ConnectionRefusedError(), "PostgreSQL is not running at db:5432/x"),
+        (FileNotFoundError(2, "No such file"), "PostgreSQL is not running at db:5432/x"),
+        (FileNotFoundError(2, "No such file", "ca.crt"), "Could not connect .*'ca.crt'"),
     ],
 )
 async def test_the_cause_is_named(monkeypatch, cause, message):
@@ -71,6 +73,14 @@ async def test_extensions_in_a_schema_of_their_own(database_url, tmp_path):
     assert answer.files[0].path == "a.py"
     await indexer.close()
     await pool.close()
+
+
+async def test_tables_of_a_later_version_reach_old_databases(pool, database_url, monkeypatch):
+    monkeypatch.setattr(db, "_SETUP_VERSION", "2")
+    monkeypatch.setattr(db, "_SETUP", db._SETUP + "CREATE TABLE cocode.brand_new (x integer);")
+    second = await db.connect(database_url)
+    assert await second.fetchval("SELECT count(*) FROM cocode.brand_new") == 0
+    await second.close()
 
 
 async def test_an_old_pgvector(database_url, monkeypatch):

@@ -261,6 +261,38 @@ class TestListing:
         git(project, "worktree", "add", project / "trees" / "copy")
         assert set(list_files(project, 1_000)) == {"a.py", "libs/library/lib.py"}
 
+    def test_new_files_in_a_tracked_build_folder(self, project):
+        write(project, {"tools/build/main.py": ""})
+        git(project, "add", ".")
+        write(project, {"tools/build/new.py": "", "out/bundle.js": "", "tools/out/x.js": ""})
+        assert set(list_files(project, 1_000)) == {"tools/build/main.py", "tools/build/new.py"}
+
+    def test_submodules_in_a_worktree(self, project, tmp_path):
+        library = write(tmp_path / "library", {"lib.py": ""})
+        git(library, "init")
+        git(library, "add", ".")
+        git(library, "commit", "-m", "first")
+        git(project, "submodule", "add", library, "library")
+        git(project, "commit", "-m", "first")
+        git(project, "worktree", "add", tmp_path / "copy")
+        git(tmp_path / "copy", "submodule", "update", "--init")
+        assert set(list_files(tmp_path / "copy", 1_000)) == {"library/lib.py"}
+
+    def test_a_folder_that_holds_repositories(self, project, tmp_path):
+        """Git has to be asked for each of them."""
+        write(project, {"app/a.py": "", "app/secrets/k.py": "", "notes.py": ""})
+        write(project, {".gitignore": "secrets/\n!app/\n", ".git/info/exclude": "notes.py\n"})
+        write(tmp_path, {"loose.py": ""})
+        assert set(list_files(tmp_path, 1_000)) == {"loose.py", "project/app/a.py"}
+
+    def test_one_broken_repository_does_not_spoil_the_rest(self, project, tmp_path):
+        """As when the main repository of an old worktree was deleted."""
+        write(project, {"a.py": ""})
+        write(tmp_path, {"old/c.py": "", "old/.git": "gitdir: /gone/.git/worktrees/old\n"})
+        assert set(list_files(tmp_path, 1_000)) == {"project/a.py"}
+        with pytest.raises(CocodeError, match="Git could not list the files in .*old"):
+            list_files(tmp_path / "old", 1_000)
+
     def test_what_is_no_plain_file(self, project, tmp_path):
         outside = write(tmp_path / "outside", {"private.py": ""})
         write(project, {"a.py": "", "large.py": "#" * 2_000, "gone.py": "", "notes.txt": ""})
@@ -278,12 +310,18 @@ class TestListing:
             "app/generated.py": "",
             "app/keep/generated.py": "",
             "secrets/k.py": "",
-            ".gitignore": b"\xef\xbb\xbfsecrets/\ngenerated.py\n",
+            ".gitignore": b"\xef\xbb\xbfsecrets/\n!\n\\\ngenerated.py\n",  # two lines are no rules
             "app/keep/.gitignore": "!generated.py\n",
         }
         root = write(tmp_path / "plain", files)
         (root / "loop").symlink_to(root)
         assert set(list_files(root, 1_000)) == {"app/a.py", "app/keep/generated.py"}
+
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads all")
+    def test_files_that_may_not_be_read(self, project):
+        write(project, {"a.py": "", "private.py": ""})
+        (project / "private.py").chmod(0)
+        assert set(list_files(project, 1_000)) == {"a.py"}
 
     def test_any_change_shows(self, project):
         write(project, {"a.py": "1"})

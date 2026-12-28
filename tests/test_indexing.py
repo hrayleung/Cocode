@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import httpx2
 import pytest
 
 from cocode_mcp import db
@@ -15,6 +16,7 @@ from cocode_mcp.indexing import Indexer
 from cocode_mcp.search import Searcher
 
 from .conftest import FakeEmbedder
+from .test_embeddings import google, google_reply
 
 WORKER = Path(__file__).with_name("index_worker.py")
 
@@ -185,6 +187,37 @@ async def test_a_refused_text_only_costs_its_own_file(indexer, pool, embedder, r
     assert (status.files, healthy.files, healthy.note) == (43, 43, "")
 
 
+async def test_refused_texts_never_hold_up_healthy_files(settings, pool, repo):
+    """With the real client: it stops early if its settings seem wrong."""
+
+    def handler(request):
+        if b"unacceptable" in request.content:
+            return httpx2.Response(400, json={"error": {"message": "refused"}})
+        return google_reply(request)
+
+    indexer = Indexer(settings, pool, google(handler))
+    for number in range(8):
+        (repo / f"bad{number}.py").write_text(f"unacceptable = 'a rather long value {number}'\n")
+    for attempt in range(6):
+        (repo / "app" / "db.py").write_text(f"def attempt_{attempt}():\n    return 1\n")
+        status = await indexer.refresh(repo)
+        assert status.note.startswith("8 files could not be updated: Google returned an error")
+        assert await lines(pool, status, f"attempt_{attempt}") == (1, 2)
+    await indexer.close()
+
+
+async def test_a_file_that_could_not_be_read_is_tried_again(indexer, pool, repo, monkeypatch):
+    def fail(_file):
+        raise OSError(24, "Too many open files")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("cocode_mcp.indexing._read", fail)
+        with pytest.raises(CocodeError, match="Too many open files"):
+            await indexer.refresh(repo)
+    status = await indexer.refresh(repo)
+    assert (status.files, status.note) == (3, "")
+
+
 async def test_total_failure_is_an_error(indexer, embedder, repo):
     embedder.break_on = " "
     with pytest.raises(CocodeError, match="the fake provider is down"):
@@ -289,6 +322,24 @@ async def test_clear(indexer, pool, settings, repo):
     assert (await indexer.refresh(repo)).chunks == status.chunks
 
 
+async def test_clearing_can_be_interrupted_at_any_time(indexer, repo):
+    for attempt in range(25):
+        await indexer.refresh(repo)
+        task = asyncio.create_task(indexer.clear(repo))
+        await asyncio.sleep(attempt / 2_000)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert (await indexer.refresh(repo)).files == 3
+
+
+async def test_tables_that_vanish_are_built_again(indexer, pool, repo):
+    status = await indexer.refresh(repo)
+    await pool.execute(f'DROP SCHEMA "{status.schema}" CASCADE')
+    again = await indexer.refresh(repo)
+    assert (again.files, again.chunks, again.note) == (status.files, status.chunks, "")
+    assert await paths(pool, again) == ["README.md", "app/billing.py", "app/db.py"]
+
+
 async def test_revisions_are_never_used_twice(indexer, repo):
     """Searches keep what they know about a revision, such as which file uses which."""
     first = await indexer.refresh(repo)
@@ -343,14 +394,21 @@ async def test_indexes_of_deleted_folders_are_removed(
     shutil.rmtree(settings.home / "state" / other.schema)
 
     fresh = Indexer(settings, pool, embedder)
-    await fresh.forget_deleted_projects()
+    await fresh.forget_old_projects()
     assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 3  # not on the first day
     await pool.execute("UPDATE cocode.indexes SET updated_at = now() - interval '2 days'")
-    await fresh.forget_deleted_projects()
+    await fresh.forget_old_projects()
     left = {row["schema_name"] for row in await pool.fetch("SELECT * FROM cocode.indexes")}
     assert left == {kept.schema, other.schema}
     assert await pool.fetchval("SELECT to_regnamespace($1)", gone.schema) is None
     assert not (settings.home / "state" / gone.schema).exists()
+
+    # Nobody can tell whether another computer still exists. A month without use has to do
+    await pool.execute("UPDATE cocode.indexes SET updated_at = now() - interval '31 days'")
+    await fresh.forget_old_projects()
+    assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 0
+    assert (await fresh.refresh(repo)).files == 3
+    await fresh.close()
 
 
 async def test_unsuitable_paths(indexer, tmp_path):

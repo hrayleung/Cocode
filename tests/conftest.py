@@ -89,6 +89,9 @@ class FakeEmbedder:
     def document(self, title: str, text: str) -> str:
         return f"{title}\n{text}"
 
+    def begin(self, *, proven):
+        self.failure = None
+
     def batches(self, texts):
         return [list(texts[i : i + 100]) for i in range(0, len(texts), 100)]
 

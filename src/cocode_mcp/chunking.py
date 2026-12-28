@@ -93,7 +93,9 @@ def _code(lines: list[str], symbols: list[Symbol], language: str) -> Iterator[_D
         members: list[_Unit] = []
         if symbol.symbol_type in _CONTAINERS:
             later = islice(units, position, None)
-            members = list(takewhile(lambda member, end=unit.end: member.start <= end, later))
+            inside = takewhile(lambda member, end=unit.end: member.start <= end, later)
+            # A class on a single line stays as it is
+            members = [m for m in inside if m.symbol.line_start > symbol.line_start]
         text, rows = _outline(lines, unit, members)
         name = symbol.symbol_name
         yield _Draft(

@@ -75,7 +75,7 @@ class Engine:
             self._embedder, self._pool = embedder, pool
             try:
                 await db.forget_unused_vectors(pool)
-                await self.indexer.forget_deleted_projects()
+                await self.indexer.forget_old_projects()
             except Exception:  # tidying up is no reason to refuse to work
                 logger.exception("Could not remove old data")
 
@@ -190,7 +190,11 @@ def _explained():
         yield
     except CocodeError as error:
         raise ToolError(str(error)) from error
-    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError) as error:
+    except (
+        asyncpg.UndefinedTableError,
+        asyncpg.UndefinedColumnError,
+        asyncpg.InvalidSchemaNameError,
+    ) as error:
         raise ToolError(
             "The index was removed or is being rebuilt. Ask again in a moment."
         ) from error
