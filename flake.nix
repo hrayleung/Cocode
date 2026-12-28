@@ -8,14 +8,13 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        python = pkgs.python311;
+        postgresql = pkgs.postgresql_18.withPackages (extensions: [ extensions.pgvector ]);
       in {
         devShells.default = pkgs.mkShell {
           buildInputs = [
-            python
-            python.pkgs.pip
-            python.pkgs.virtualenv
-            pkgs.postgresql_16
+            pkgs.python313
+            pkgs.uv
+            postgresql
             pkgs.git
           ];
 
@@ -29,12 +28,11 @@
               echo "listen_addresses = ''''" >> "$PGDATA/postgresql.conf"
             fi
 
-            [ ! -d "venv" ] && python -m venv venv
-            source venv/bin/activate
+            export COCOINDEX_DATABASE_URL="postgresql:///cocode?host=$PGDATA"
             [ ! -f ".env" ] && cp .env.example .env 2>/dev/null || true
 
             echo "✓ Nix dev shell ready"
-            echo "Run: pip install -e .[dev]"
+            echo "Run: uv sync && pg_ctl start -l .postgres/log && createdb cocode"
           '';
         };
       });

@@ -1,6 +1,7 @@
 """Connecting to PostgreSQL, and what the user is told when it does not work."""
 
 import asyncio
+import re
 from pathlib import Path
 
 import pytest
@@ -14,10 +15,9 @@ async def test_not_running():
         await db.connect("postgresql://localhost:1/cocode")
 
 
-async def test_missing_database(postgres_server):
-    url = postgres_server.replace("/postgres?", "/absent?")
-    with pytest.raises(CocodeError, match="Create it with: createdb absent"):
-        await db.connect(url)
+async def test_missing_database(database_url):
+    with pytest.raises(CocodeError, match=r"Create it with: createdb test_\w+_absent"):
+        await db.connect(re.sub(r"(test_\w+)", r"\1_absent", database_url))
 
 
 async def test_the_password_is_never_shown():
