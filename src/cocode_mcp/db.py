@@ -81,6 +81,13 @@ async def connect(url: str) -> asyncpg.Pool:
     return await asyncpg.create_pool(url, min_size=0, max_size=8, init=register_vector)
 
 
+async def forget_unused_vectors(pool: asyncpg.Pool, days: int = 90) -> None:
+    """Keep the vector cache from growing without end."""
+    await pool.execute(
+        "DELETE FROM cocode.embedding_cache WHERE used_on < current_date - $1::int", days
+    )
+
+
 def _place(url: str) -> str:
     """Where the database is, without the password."""
     parts = urlsplit(url)
