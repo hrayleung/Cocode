@@ -1,780 +1,197 @@
 # Cocode
 
-MCP server for semantic codebase search, powered by [CocoIndex](https://cocoindex.io/) for real-time incremental indexing and intelligent ranking.
+An MCP server that finds code by what it does. Ask "where are failed payments retried" and your
+agent gets the functions that do it, with file paths and line numbers, without having to guess
+what anything is called.
 
-Search your codebase semantically without memorizing exact function names—find "HTTP error handler" and get all error handling logic, even if it doesn't contain those exact keywords.
+- **Whole functions.** Code is split into functions, methods and class outlines. Only very long
+  ones are divided.
+- **Meaning and words together.** Vector search finds what you mean, BM25 finds what you name.
+- **Always current.** Every search first picks up edits, new files, deletions and branch switches.
+  Only changed functions are sent to the embedding service.
+- **Nothing to compile.** Python, PostgreSQL and one API key.
 
-## Built on CocoIndex
+## Does it help?
 
-Cocode leverages [CocoIndex](https://cocoindex.io/), a data transformation framework designed for AI applications. CocoIndex provides:
+Yes, moderately. Claude Haiku 5.5 got the same 42 tasks with and without cocode, such as "treat a
+path below a regular file as not found", and had to name the files to change.
 
-- **Incremental Processing**: Only re-indexes changed files, not the entire codebase—real-time updates with minimal computation
-- **Tree-sitter Integration**: Intelligent code chunking based on syntax structure (not arbitrary line breaks) for syntactically coherent embeddings
-- **Automatic Synchronization**: Keeps the vector index in sync with source code changes across long time horizons
-- **AI Integration**: Powers code context for AI agents and development tools
+| Average of 42 tasks | Without cocode | With cocode |
+|---|---|---|
+| A right file among the answers | 83% | 88% |
+| A right file named first | 79% | 76% |
+| Steps | 6.0 | 4.0 |
+| Time | 16 s | 11 s |
+| Tokens | 43,700 | 34,900 |
+| Cost | 0.28 cents | 0.25 cents |
 
-This combination enables fast, accurate semantic search that stays up-to-date as your code evolves.
+It found the right files about as often, in a third fewer steps. The three projects are well known
+and well named, which probably favours grep.
 
-## Key Features
+The search on its own answers 114 questions about four projects. How often is the right file first?
 
-### Hybrid Search Architecture
-- **Vector Similarity**: pgvector cosine similarity for semantic understanding
-- **BM25 Keyword Search**: PostgreSQL full-text search for exact term matching
-- **Reciprocal Rank Fusion**: Intelligently combines multiple search strategies with configurable weights
-- **Symbol-Level Indexing**: Functions, classes, and methods indexed separately with precise line numbers
+| | 0.1.2 | 0.1.2 with Cohere reranking | 0.2 | 0.2, in the first five |
+|---|---|---|---|---|
+| Questions written by hand | 21% | 67% | **83%** | 100% |
+| Commit messages | 56% | 62% | **74%** | 94% |
+| Commit messages without names from the code | 46% | 54% | **56%** | 81% |
 
-### Intelligent Ranking
-- **Graph-Based Centrality**: PageRank algorithm identifies structurally important files (e.g., core utilities imported by many modules)
-- **Category Boosting**: Prioritizes implementation code over tests/docs/config (configurable weights)
-- **Multi-Hop Graph Traversal**: Finds related files via import dependencies (up to 3 hops by default)
-- **Optional Cohere Reranking**: rerank-v3.5 for improved relevance (when API key provided)
+[evals/](evals/README.md) has the method, the details and the limits of these numbers.
 
-### Multiple Embedding Providers
-- **Jina** (default): Late chunking preserves cross-chunk context
-- **Mistral**: Codestral Embed optimized specifically for code
-- **OpenAI**: text-embedding-3-large with contextual headers
+## Quick start
 
-### Real-Time Incremental Indexing
-- **File-Level Change Detection**: Only re-indexes modified files based on timestamps
-- **Automatic Index Updates**: First search triggers indexing; subsequent searches use cached results
-- **Symbol-Level Updates**: UPSERT operations for functions/classes when files change
-- **Graph Cache Invalidation**: Import graphs automatically refresh when dependencies change
-
-## Installation
-
-### Prerequisites
-
-- Python 3.10+
-- PostgreSQL with `pgvector` (`vector`) extension (the server will also attempt to enable `pgcrypto` for UUIDs)
-- API key for at least one embedding provider
-- **Rust toolchain** (only required for building from source):
-  - Install via [rustup](https://rustup.rs/): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-  - Includes `cargo` and the Rust compiler
-
-### Quick Install
-
-Install from PyPI using `pip`, `uvx`, or `pipx`:
+**1. PostgreSQL with pgvector**
 
 ```bash
-# Using pip
-pip install cocode-mcp
+# macOS
+brew install postgresql@18 pgvector
+brew services start postgresql@18
+$(brew --prefix postgresql@18)/bin/createdb cocode
 
-# Or using uvx (isolated environment, no global install)
-uvx --from cocode-mcp cocode
-
-# Or using pipx (isolated environment with global command)
-pipx install cocode-mcp
-
-# Verify installation
-cocode --help
+# or anywhere with Docker
+docker run -d --name cocode-db -p 127.0.0.1:5432:5432 -v cocode-db:/var/lib/postgresql \
+  -e POSTGRES_USER=$USER -e POSTGRES_DB=cocode -e POSTGRES_HOST_AUTH_METHOD=trust \
+  pgvector/pgvector:pg18
 ```
 
-**Note**: If you encounter errors with the pre-built wheels (e.g., `undefined symbol` errors), install from source instead (see below).
+Homebrew's pgvector works with PostgreSQL 18 and newer only.
 
-### From Source (Recommended)
-
-Building from source ensures compatibility with your system and provides the latest features.
-
-#### Standard Installation
+**2. An API key** for one embedding service. Google is the default
+([get a key](https://aistudio.google.com/apikey)).
 
 ```bash
-# Clone the repository
-git clone https://github.com/hrayleung/Cocode.git
-cd Cocode
-
-# Install build tools (if not already installed)
-pip install maturin
-
-# Build and install Rust extensions + Python dependencies
-# This command builds the Rust extension in release mode and installs all dependencies
-maturin develop --release
-
-# Create .env file
-cp .env.example .env
-# Edit .env with your API keys
+mkdir -p ~/.cocode && echo "GOOGLE_API_KEY=your-key" >> ~/.cocode/.env
 ```
 
-#### NixOS / Nix Flakes
+> **Your code is sent to the service you choose.** On Google's free tier, Google may use it to
+> improve its products. On the paid tier it does not. Check this before you index private code.
+
+**3. Your agent.** For Claude Code:
 
 ```bash
-# Clone repository
-git clone https://github.com/hrayleung/Cocode.git
-cd Cocode
-
-# Enter dev shell (includes Python 3.11, PostgreSQL 16, and dependencies)
-nix develop
-
-# Install dependencies and build Rust extensions (requires Rust toolchain)
-maturin develop --release
-
-# Create .env file (automatically copied by shellHook)
-# Edit .env with your API keys
+claude mcp add --scope user cocode -- uvx --from cocode-mcp cocode
 ```
 
-The Nix flake automatically:
-- Sets up PostgreSQL 16 (via Unix socket) in `.postgres/`
-- Creates a Python virtual environment in `venv/`
-- Activates the venv automatically
-- Copies `.env.example` to `.env` if it doesn't exist
-
-### Required Environment Variables
-
-```bash
-# PostgreSQL (requires pgvector; server also attempts to CREATE EXTENSION pgcrypto)
-COCOINDEX_DATABASE_URL=postgresql://localhost:5432/cocode
-
-# Embeddings (choose at least one)
-OPENAI_API_KEY=sk-...          # OpenAI embeddings
-JINA_API_KEY=jina_...          # Jina late chunking (requires USE_LATE_CHUNKING=true)
-MISTRAL_API_KEY=...            # Mistral Codestral Embed
-
-# Select provider: jina, mistral, or openai (default: jina)
-EMBEDDING_PROVIDER=jina
-USE_LATE_CHUNKING=true         # Required for Jina
-
-# Optional: Cohere reranking
-COHERE_API_KEY=...
-ENABLE_RERANKER=true  # enabled by default when COHERE_API_KEY is set
-```
-
-## MCP Configuration
-
-Cocode works with multiple MCP clients. Choose the setup that matches your workflow.
-
-<details>
-<summary><b>Claude Desktop</b></summary>
-
-Claude Desktop reads its configuration from `claude_desktop_config.json`:
-
-**Configuration File Locations**:
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
-
-**Configuration Example**:
+For other clients, add this to their MCP configuration:
 
 ```json
 {
   "mcpServers": {
-    "cocode": {
-      "command": "cocode",
-      "args": [],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-        "JINA_API_KEY": "jina_...",
-        "EMBEDDING_PROVIDER": "jina",
-        "USE_LATE_CHUNKING": "true",
-        "COHERE_API_KEY": "your_cohere_key_optional"
-      }
-    }
+    "cocode": { "command": "uvx", "args": ["--from", "cocode-mcp", "cocode"] }
   }
 }
 ```
 
-**Important Notes**:
-- Use **absolute paths** in `args` if needed
-- Avoid **trailing commas** in JSON (causes silent failures)
-- **Restart Claude Desktop completely** after config changes (not just close window)
-- Claude Desktop does **not** support `${VAR_NAME}` environment variable substitution (use literal values instead). Other clients like VS Code and `.mcp.json` configs support `${VAR_NAME}` or `${env:VAR}` syntax
+The first search in a project builds its index: a few seconds for 100 files, a few minutes for
+several thousand. If it takes longer than 50 seconds, the agent gets what is ready so far, and the
+rest continues in the background.
 
-**Alternative: Using uvx for isolation**:
+## Tools
 
-```json
-{
-  "mcpServers": {
-    "cocode": {
-      "command": "uvx",
-      "args": ["--from", "cocode-mcp", "cocode"],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-        "JINA_API_KEY": "jina_..."
-      }
-    }
-  }
-}
+**`codebase_retrieval_full`** finds code.
+
+| Input | |
+|---|---|
+| `query` | What the code does, or the task itself, in plain words |
+| `path` | Project folder. Default: the current directory |
+| `identifiers` | Names that may appear in the code, if any come to mind |
+| `include_tests` | Rank tests as high as other code. Default: no |
+| `top_k` | Files to return. Default: 8 |
+
+The answer shows the best functions of the first two files in full and lists the other files with
+their best matches:
+
+````
+Searched 94 files in /work/shop.
+
+## app/payments/retry.py
+imports app/payments/gateway.py, app/db.py | used by app/worker.py
+
+L41-78 function retry_failed_payments
+```python
+def retry_failed_payments(now):
+    ...
 ```
 
-*Note: Before PyPI publication, use `"args": ["--from", "git+https://github.com/hrayleung/Cocode.git", "cocode"]` to install from source.*
-
-</details>
-
-<details>
-<summary><b>Claude Code CLI</b></summary>
-
-#### Option 1: Add via CLI (Recommended)
-
-```bash
-# Add to your user config (available across all projects)
-claude mcp add --scope user cocode -- cocode
-
-# Or add to current project only
-claude mcp add --scope project cocode -- cocode
-
-# With environment variables baked in
-claude mcp add --scope user \
-  -e COCOINDEX_DATABASE_URL=postgresql://localhost:5432/cocode \
-  -e JINA_API_KEY="${JINA_API_KEY}" \
-  -e EMBEDDING_PROVIDER=jina \
-  -e USE_LATE_CHUNKING=true \
-  cocode -- cocode
-```
-
-#### Option 2: Project Configuration
-
-Create `.mcp.json` in your project root:
-
-```json
-{
-  "mcpServers": {
-    "cocode": {
-      "command": "cocode",
-      "args": [],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-        "JINA_API_KEY": "${JINA_API_KEY}",
-        "EMBEDDING_PROVIDER": "jina",
-        "USE_LATE_CHUNKING": "true"
-      }
-    }
-  }
-}
-```
-
-#### Option 3: Run Standalone
-
-```bash
-cocode
-# or
-python -m src.server
-```
-
-#### Verify Installation
-
-In Claude Code:
-```text
-/mcp
-```
-
-</details>
-
-<details>
-<summary><b>VS Code (GitHub Copilot)</b></summary>
-
-VS Code supports MCP servers through workspace or user settings.
-
-**Workspace Configuration** (`.vscode/settings.json`):
-
-```json
-{
-  "github.copilot.chat.mcp.servers": {
-    "cocode": {
-      "command": "cocode",
-      "args": [],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-        "JINA_API_KEY": "${env:JINA_API_KEY}",
-        "EMBEDDING_PROVIDER": "jina",
-        "USE_LATE_CHUNKING": "true"
-      }
-    }
-  }
-}
-```
-
-**User Configuration** (global settings):
-1. Open Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`)
-2. Search "Preferences: Open User Settings (JSON)"
-3. Add the same `github.copilot.chat.mcp.servers` object
-
-**Using Input Variables for Secrets**:
-
-```json
-{
-  "github.copilot.chat.mcp.servers": {
-    "cocode": {
-      "command": "cocode",
-      "args": [],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "${input:databaseUrl}",
-        "JINA_API_KEY": "${input:jinaApiKey}"
-      }
-    }
-  },
-  "inputs": [
-    {
-      "id": "databaseUrl",
-      "type": "promptString",
-      "description": "PostgreSQL database URL"
-    },
-    {
-      "id": "jinaApiKey",
-      "type": "promptString",
-      "password": true,
-      "description": "Jina API Key"
-    }
-  ]
-}
-```
-
-</details>
-
-<details>
-<summary><b>Codex CLI</b></summary>
-
-Codex stores MCP server configs in `~/.codex/config.toml`.
-
-#### Option 1: Add via CLI (Codex)
-
-```bash
-# Add the server (stdio transport)
-codex mcp add cocode \
-  --env COCOINDEX_DATABASE_URL=postgresql://localhost:5432/cocode \
-  --env JINA_API_KEY="${JINA_API_KEY}" \
-  --env EMBEDDING_PROVIDER=jina \
-  --env USE_LATE_CHUNKING=true \
-  -- cocode
-
-# Verify
-codex mcp list
-codex mcp get cocode
-```
-
-#### Option 2: Edit `~/.codex/config.toml`
-
-```toml
-[mcp_servers.cocode]
-command = "cocode"
-args = []
-
-[mcp_servers.cocode.env]
-COCOINDEX_DATABASE_URL = "postgresql://localhost:5432/cocode"
-JINA_API_KEY = "jina_..."
-EMBEDDING_PROVIDER = "jina"
-USE_LATE_CHUNKING = "true"
-```
-
-</details>
-
-<details>
-<summary><b>Warp Terminal</b></summary>
-
-Warp supports MCP servers through its settings UI.
-
-**Setup Steps**:
-1. Open Warp Settings via:
-   - `Settings > MCP Servers`, or
-   - `Warp Drive > Personal > MCP Servers`, or
-   - Command Palette: search "Open MCP Servers", or
-   - `Settings > AI > Manage MCP servers`
-2. Click `+ Add` button
-3. Choose configuration type:
-   - **CLI Server (Command)**: For local executables
-   - **Streamable HTTP/SSE Server (URL)**: For remote servers
-
-**CLI Server Configuration**:
-
-```json
-{
-  "command": "cocode",
-  "args": [],
-  "env": {
-    "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-    "JINA_API_KEY": "jina_...",
-    "EMBEDDING_PROVIDER": "jina",
-    "USE_LATE_CHUNKING": "true"
-  },
-  "working_directory": "/path/to/your/project"
-}
-```
-
-**Multiple Servers**: Paste JSON under the `mcpServers` key:
-
-```json
-{
-  "mcpServers": {
-    "cocode": {
-      "command": "cocode",
-      "args": [],
-      "env": {
-        "COCOINDEX_DATABASE_URL": "postgresql://localhost:5432/cocode",
-        "JINA_API_KEY": "jina_..."
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>Troubleshooting MCP Setup</b></summary>
-
-#### Server Not Appearing
-
-1. **Check Configuration Syntax**:
-   - Validate JSON (no trailing commas)
-   - Use absolute paths in `args` if needed
-   - Ensure environment variables are quoted strings
-
-2. **Restart the Client**:
-   - Claude Desktop: Fully quit (not just close window)
-   - VS Code: Reload window or restart
-   - Warp: Restart terminal
-
-3. **Verify Server Installation**:
-```bash
-# Check if cocode is in PATH
-which cocode
-
-# Test server directly
-cocode
-```
-
-#### Connection Failures
-
-1. **Check PostgreSQL**:
-```bash
-# Test database connection
-psql postgresql://localhost:5432/cocode
-
-# Verify pgvector extension
-psql -d cocode -c "SELECT * FROM pg_extension WHERE extname = 'vector';"
-```
-
-2. **Verify API Keys**:
-   - Ensure keys are valid and not expired
-   - Check that `EMBEDDING_PROVIDER` matches the key you provided
-   - For Jina: `USE_LATE_CHUNKING=true` must be set
-
-3. **Check Logs**:
-   - **Claude Desktop**: Check MCP logs in the application
-   - **VS Code**: View Output panel → select "MCP" channel
-   - **Warp**: View server logs in MCP settings
-
-#### Common Errors
-
-**"Could not connect to server"**:
-- Verify server command is correct and in PATH
-- Check that all required environment variables are set
-- Ensure PostgreSQL is running
-
-**"Database connection failed"**:
-- Confirm PostgreSQL is running: `pg_isready`
-- Verify database URL format: `postgresql://user:pass@host:port/dbname`
-- Ensure database exists: `createdb cocode`
-
-**"Missing API key"**:
-- Set at least one embedding provider key
-- If using Jina: set both `JINA_API_KEY` and `USE_LATE_CHUNKING=true`
-- If using Mistral: set `MISTRAL_API_KEY`
-
-**Silent Failures**:
-- Check for trailing commas in JSON configuration
-- Validate JSON with a linter
-- Review application logs for specific error messages
-
-**Performance Issues**:
-- First indexing can take several minutes for large codebases
-- Check PostgreSQL memory settings if indexing is very slow
-- Consider enabling graph cache: automatically enabled by default
-
-</details>
-
-## MCP Tools
-
-| Tool | Description |
-|------|-------------|
-| `codebase_retrieval_full(query, path, top_k, max_symbols, max_symbols_per_file, max_code_chars, include_dependencies)` | Returns key files + import dependencies + full implementations of relevant symbols (functions/classes/methods). |
-| `clear_index(path)` | Delete index to force re-indexing on next search. |
-
-### Result Format
-
-`codebase_retrieval_full` returns an object:
-- `files`: ranked key files (with category + line hints)
-- `dependencies`: import edges between returned files
-- `symbols`: full code implementations for the most relevant functions/classes/methods
-
-### Example Queries
-
-```
-"Where is user authentication implemented?"
-"How does the payment processing work?"
-"Find all database connection code"
-```
-
-## How It Works
-
-### 1. Indexing Phase (Automatic on First Search)
-
-When you search a codebase for the first time, Cocode:
-
-1. **Repository Registration**: Creates metadata entry with path hash to handle duplicate folder names
-2. **CocoIndex Processing**:
-   - Scans repository for supported file types (`.py`, `.ts`, `.js`, `.go`, `.rs`, etc.)
-   - Intelligently chunks code using Tree-sitter AST parsing (respects function/class boundaries)
-   - Generates embeddings for each chunk using your selected provider
-   - Stores chunks with HNSW vector index for fast similarity search
-3. **Symbol Extraction** (parallel):
-   - Parses functions, classes, and methods using Tree-sitter
-   - Extracts signatures, docstrings, visibility, and categorization
-   - Stores with precise line numbers and separate embeddings
-4. **Import Graph Construction**:
-   - Parses import statements across all files
-   - Builds bidirectional dependency graph (imports + imported_by)
-   - Computes PageRank centrality scores
-   - Caches graph for fast traversal
-
-**Subsequent searches reuse the index**, only re-indexing files that changed (via mtime comparison).
-
-### 2. Search Phase (Real-Time)
-
-When you query the codebase:
-
-1. **Query Embedding**: Convert natural language query to vector using selected provider
-2. **Parallel Search Execution** (ThreadPoolExecutor with 3 workers):
-   - **Vector Search**: pgvector cosine similarity on chunk embeddings
-   - **BM25 Search**: PostgreSQL full-text search with `ts_rank_cd` scoring
-   - **Symbol Search**: Vector + BM25 on functions/classes/methods
-3. **Reciprocal Rank Fusion**: Combines results with configurable weights (vector=0.6, bm25=0.4, symbol=0.7)
-4. **Ranking Pipeline**:
-   - **Centrality Boost**: Amplifies scores for structurally important files (PageRank)
-   - **Category Boost**: Prioritizes implementation > docs > config > tests
-   - **Cohere Rerank** (optional): LLM-based reranking for improved relevance
-5. **Post-Processing**:
-   - **File Aggregation**: Groups chunks by file, keeps top 3 per file
-   - **Graph Expansion**: BFS traversal finds related files via imports (up to 3 hops)
-   - **Tiered Results**: Top 3 with full code excerpts, remainder as compact signatures
-
-### 3. Incremental Updates (Transparent)
-
-On subsequent searches, Cocode automatically:
-
-1. **Change Detection**: Compares file modification times against last index time
-2. **Selective Re-indexing**: Only processes changed/new/deleted files
-3. **Symbol Updates**: UPSERT operations via `ON CONFLICT` constraints
-4. **Graph Cache Refresh**: Invalidates affected import relationships
-5. **Centrality Recalculation**: Updates PageRank scores if graph topology changed
-
-This ensures your search results always reflect the current state of the codebase with minimal latency.
-
-## Architecture
-
-```
-config/
-└── settings.py              # Environment-driven configuration
-
-src/
-├── server.py                # FastMCP entry point (2 tools)
-│
-├── indexer/                 # CocoIndex Integration
-│   ├── service.py           # IndexerService singleton - orchestrates indexing
-│   ├── flow.py              # CocoIndex flows for chunking/embedding
-│   ├── repo_manager.py      # Repository metadata and status tracking
-│   ├── symbol_indexing.py   # AST-based function/class extraction
-│   └── call_graph_indexing.py # (Experimental) call edge extraction
-│
-├── retrieval/               # Hybrid Search Pipeline
-│   ├── service.py           # SearchService singleton - orchestrates search
-│   ├── hybrid.py            # RRF fusion + parallel execution
-│   ├── vector_search.py     # pgvector cosine similarity
-│   ├── bm25_search.py       # PostgreSQL FTS with ts_rank_cd
-│   ├── symbol_search.py     # Symbol-level search (vector + BM25)
-│   ├── file_categorizer.py  # Category-based score boosting
-│   ├── centrality.py        # PageRank computation and boosting
-│   ├── graph_expansion.py   # Multi-hop import traversal (BFS)
-│   ├── graph_cache.py       # Import graph caching (30-50% faster)
-│   ├── fts_setup.py         # Lazy FTS index creation
-│   └── reranker.py          # Cohere rerank-v3.5 integration
-│
-├── parser/                  # AST-Based Code Analysis
-│   ├── ast_parser.py        # Tree-sitter import parsing (8 languages)
-│   ├── symbol_extractor.py  # Symbol metadata extraction (Python, Go)
-│   └── call_extractor.py    # Function call extraction (Python, Go)
-│
-├── embeddings/              # Multi-Provider Support
-│   ├── backend.py           # Provider selection + API key validation
-│   ├── provider.py          # Base provider interface (singleton pattern)
-│   ├── jina.py              # Jina late chunking implementation
-│   ├── mistral.py           # Codestral Embed implementation
-│   └── openai.py            # OpenAI embeddings implementation
-│
-└── storage/                 # Database Layer
-    ├── schema.py            # PostgreSQL table definitions
-    └── postgres.py          # Connection pooling + query helpers
-```
-
-### Search Pipeline
-
-```
-Query → Embedding
-         ↓
-       [Parallel Search - ThreadPoolExecutor]
-       ├─ Vector search (pgvector cosine)
-       ├─ BM25 search (PostgreSQL FTS)
-       └─ Symbol search (functions/classes)
-         ↓
-       Reciprocal Rank Fusion (weights: vector=0.6, bm25=0.4, symbol=0.7)
-         ↓
-       Centrality Boost (PageRank)
-         ↓
-       Category Boost (impl=1.0, docs=0.7, config=0.6, tests=0.3)
-         ↓
-       Cohere Rerank (optional)
-         ↓
-       Aggregate by File (top 3 chunks per file)
-         ↓
-       Graph Expansion (related files via imports)
-```
-
-## Configuration
-
-### Embedding Providers
-
-| Variable | Description |
-|----------|-------------|
-| `EMBEDDING_PROVIDER` | `jina`, `mistral`, or `openai` (default: `jina`) |
-| `JINA_API_KEY` | Jina late chunking - preserves cross-chunk context |
-| `USE_LATE_CHUNKING` | Must be `true` for Jina selection (default: `true`) |
-| `JINA_MODEL` | Jina model name (default: `jina-embeddings-v3`) |
-| `MISTRAL_API_KEY` | Codestral Embed - optimized for code |
-| `MISTRAL_EMBED_MODEL` | Mistral model name (default: `codestral-embed`) |
-| `OPENAI_API_KEY` | OpenAI embeddings (default fallback) |
-| `EMBEDDING_MODEL` | OpenAI embedding model (default: `text-embedding-3-large`) |
-| `EMBEDDING_DIMENSIONS` | Embedding dimensions (default: `1024`; changing requires re-index) |
-
-### Search Tuning
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `VECTOR_WEIGHT` | 0.6 | RRF weight for vector search |
-| `BM25_WEIGHT` | 0.4 | RRF weight for BM25 |
-| `SYMBOL_WEIGHT` | 0.7 | RRF weight for symbol search |
-| `CENTRALITY_WEIGHT` | 1.0 | PageRank boost (0=disabled) |
-| `MAX_GRAPH_HOPS` | 3 | Import traversal depth |
-| `MAX_GRAPH_RESULTS` | 30 | Max related files |
-
-### Indexing
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CHUNK_SIZE` | 2000 | Characters per chunk |
-| `CHUNK_OVERLAP` | 400 | Overlap between chunks |
-| `ENABLE_SYMBOL_INDEXING` | true | Index functions/classes |
-
-## Database Schema
-
-### Global Tables (public schema)
-
-**repos** - Repository metadata
-- Core: `id`, `name`, `path`, `status` (`pending`/`indexing`/`ready`/`failed`)
-- Timestamps: `created_at`, `last_indexed`
-- Stats: `file_count`, `chunk_count`
-- Errors: `error_message`
-
-**{repo}_centrality** - PageRank scores (created on demand)
-- `filename` (PK), `score` (float)
-- Updated when import graph topology changes
-
-### Per-Repository Tables (schema = sanitized repo name)
-
-**codeindex_{repo}__{repo}_chunks** - CocoIndex-managed chunk store
-- Content: `filename`, `location` (char range), `content`, `embedding` (vector)
-- Indexes: HNSW on `embedding` for vector search
-- BM25: `content_tsv` (tsvector) + GIN index added lazily on first search
-- Managed entirely by CocoIndex (incremental updates, caching)
-
-**codeindex_{repo}__cocoindex_tracking** - CocoIndex internal state
-- Tracks file hashes, chunk boundaries, and behavior versions for incremental processing
-- Automatically maintained by CocoIndex
-
-**{schema}.symbols** - Functions/classes/methods
-- Metadata: `symbol_name`, `symbol_type` (function/class/method), `signature`, `docstring`
-- Location: `filename`, `line_start`, `line_end` (1-indexed, inclusive)
-- Context: `parent_symbol`, `visibility` (public/private/internal), `category` (implementation/test/api/config)
-- Search: `embedding` (vector) + HNSW, `content_tsv` (tsvector) + GIN
-- Unique constraint: `(filename, symbol_name, line_start)` for UPSERT support
-- Timestamps: `created_at`, `updated_at`
-
-**{schema}.edges** - Call graph relationships (experimental)
-- Relationships: `source_symbol_id`, `target_symbol_id`, `edge_type` ('calls', 'implements', etc.)
-- Location: `source_file`, `source_line`, `target_file`, `target_line`
-- Confidence: `1.0` (exact match), `0.7` (partial), `0.5` (unresolved/external)
-- Context: 'loop', 'conditional', 'recursive', etc.
-- CASCADE deletion when symbols removed
-
-**{schema}.graph_cache** - Import graph cache
-- `filename` (PK), `imports` (JSONB), `imported_by` (JSONB)
-- Stats: `symbol_count`, `edge_count`
-- Invalidated automatically during incremental indexing
-- 30-50% faster graph queries vs. on-the-fly parsing
-
-All table names derived from repository folder name + path hash (to handle duplicates).
-
-## Supported Languages
-
-### AST-Based Features (Tree-sitter)
-
-**Import Parsing + Graph Expansion**: Python, Go, Rust, C, C++, JavaScript, TypeScript, TSX
-- Parses import/include statements to build dependency graph
-- Handles dynamic imports, conditional imports, aliased imports
-- Falls back to regex if Tree-sitter unavailable
-
-**Symbol Extraction**: Python, Go
-- Extracts functions, classes, methods with signatures and docstrings
-- Detects visibility (public/private/internal)
-- Categorizes as implementation/test/api/config
-- Precise line number ranges (1-indexed, inclusive)
-
-### Indexed File Types (Chunked + Searchable)
-
-All these extensions are chunked and embedded for semantic + keyword search:
-
-`.py` `.rs` `.ts` `.tsx` `.js` `.jsx` `.go` `.java` `.cpp` `.c` `.h` `.hpp` `.rb` `.php` `.swift` `.kt` `.scala` `.md` `.mdx`
-
-Files not matching these extensions are ignored during indexing.
+## app/worker.py
+- L12-30 function run_jobs: `def run_jobs(queue)`
+````
+
+**`clear_index`** deletes a project's index. You should rarely need it.
+
+## Embedding services
+
+| `EMBEDDING_PROVIDER` | Model | Key | Price per million tokens | MRR in our evals |
+|---|---|---|---|---|
+| `google` (default) | `gemini-embedding-2` | `GOOGLE_API_KEY` | $0.20 | 0.80 |
+| `mistral` | `codestral-embed` | `MISTRAL_API_KEY` | $0.15 | 0.80 |
+| `cohere` | `embed-v5.0-pro` | `COHERE_API_KEY` | $0.12 | 0.78 |
+| `openai` | `text-embedding-3-large` | `OPENAI_API_KEY` | $0.13 | not measured |
+
+The differences are within the margin of error, so choose by price and terms. With Google, indexing
+costs about $0.05 per million characters of code: 17 cents for Scrapy (460 files), $1.20 for Django
+(3,000 files). Vectors are cached, so a branch switch, another worktree or a rebuild is free.
+
+If the service is down, search continues with words only, and the answer says so. Cocode never
+switches to another service by itself, because vectors of different models cannot be compared.
+
+## Settings
+
+Put them in `~/.cocode/.env`, or in the environment, which wins.
+[.env.example](.env.example) lists all of them with their defaults. The ones you may need:
+
+| | |
+|---|---|
+| `COCOINDEX_DATABASE_URL` | Default: `postgresql://localhost:5432/cocode` |
+| `EMBEDDING_PROVIDER` | See above. Changing it rebuilds the index at the next search |
+| `ENABLE_RERANKER` | Let Cohere's `rerank-v5.0-pro` weigh in on the order. It raises MRR by 0.02, adds half a second and sends the best matches to Cohere. Default: off |
+| `MAX_OUTPUT_CHARS` | Longest answer. Default: 20,000 |
+
+## Which files are searched
+
+Python, JavaScript, TypeScript, Go, Rust, C and C++ are split into functions and classes with
+tree-sitter, and their imports are followed. C#, Java, Kotlin, PHP, Ruby, Scala, Swift, shell, SQL,
+Svelte, Vue, TOML and YAML are split at syntax boundaries, and Markdown by heading.
+
+Every `.gitignore` is respected, including nested ones, and so is `.git/info/exclude`. Dependencies,
+build output and files over 500 KB are skipped.
+
+## How it works
+
+1. **Changes.** [CocoIndex](https://cocoindex.io) keeps track of every file and processes only what
+   is new, changed or gone. After the first search of a session, checking 3,000 unchanged files
+   takes 0.2 s.
+2. **Pieces.** Each function becomes one piece, and each class an outline of its methods. The code
+   in between, such as imports and constants, becomes pieces too.
+3. **Storage.** Pieces, vectors and a word index live in PostgreSQL, in one schema per project.
+   Sessions that work on the same project share it.
+4. **Search.** The question is compared with every vector, and its words are ranked with BM25, where
+   a word in a function's name counts four times. Each search votes for its best 50 pieces. Tests,
+   docs and configuration count less, unless the question is about them.
+5. **Answer.** A file with several good matches ranks above one with a single match.
+
+A search takes about 30 ms on Django's 43,000 pieces, plus 0.4 s for the embedding service to read
+the question.
+
+## Upgrading from 0.1
+
+- Indexes are rebuilt once. The old ones stay in the database until you delete them. If nothing
+  else is in there: `dropdb cocode && createdb cocode`.
+- Jina is no longer supported. Set `EMBEDDING_PROVIDER` to one of the services above.
+- The tool names are the same. Of the inputs, `query`, `path` and `top_k` remain. The answer is text
+  instead of JSON, about half as long.
+- Python 3.11 or newer is required. The settings for weights, graph and chunk overlap are gone.
 
 ## Development
 
-### Running Tests
-
 ```bash
-# All tests
-pytest
-
-# Verbose output with details
-pytest -v
-
-# Single test file
-pytest tests/test_file_categorizer.py -v
-
-# Single test method
-pytest tests/test_file_categorizer.py::TestFileCategorizerDetection::test_python_test_files -v
-
-# Pattern matching
-pytest -k "test_python"
-
-# With coverage
-pytest --cov=src --cov-report=html
+uv sync
+uv run pytest            # starts its own PostgreSQL, no keys needed
+uv run ruff check . && uv run ruff format .
+uv run python evals/run.py --help
 ```
 
-### Project Structure Notes
+The tests use a local PostgreSQL installation that has pgvector, or the server in
+`COCODE_TEST_DATABASE_URL`. [AGENTS.md](AGENTS.md) explains how the code is organised.
 
-- **Singleton Services**: `IndexerService` and `SearchService` use singleton pattern to prevent duplicate connections
-- **CocoIndex Integration**: Chunk storage delegated to CocoIndex; symbol/graph storage managed directly
-- **Thread Safety**: Uses locks for concurrent search requests
-- **Error Handling**: Graceful fallbacks when search backends fail (e.g., vector-only if BM25 fails)
-
-## Learn More
-
-- **CocoIndex Framework**: [https://cocoindex.io/](https://cocoindex.io/)
-- **CocoIndex GitHub**: [https://github.com/cocoindex-io/cocoindex](https://github.com/cocoindex-io/cocoindex)
-- **Building Codebase RAG with CocoIndex**: [https://cocoindex.io/blogs/index-code-base-for-rag](https://cocoindex.io/blogs/index-code-base-for-rag)
-- **Real-time Codebase Indexing**: [https://cocoindex.io/docs/examples/code_index](https://cocoindex.io/docs/examples/code_index)
-
-## License
-
-MIT
-
----
-
-**Questions or issues?** Open an issue on GitHub.
+MIT licensed.

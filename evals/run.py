@@ -34,6 +34,8 @@ REPOS = {
     "core": ("vuejs/core", "86ad0764fd9f7b01cef75b4fc941b03419306bf8"),
 }
 LIMIT = 8  # files per answer, as in the server
+DATABASE = os.environ.get("COCODE_EVAL_DATABASE_URL", "postgresql://localhost/cocode_evals")
+FOLDER = Path.home() / ".cache/cocode-evals"
 
 
 class ByWords(Searcher):
@@ -87,6 +89,11 @@ def questions(repos: Sequence[str]) -> list[Question]:
     return [Question(**{**q, "files": tuple(q["files"])}) for q in loaded if q["repo"] in repos]
 
 
+def home(folder: Path, database: str) -> Path:
+    """Where the records of the indexes in this database are kept."""
+    return folder / "home" / database.rsplit("/", 1)[-1]
+
+
 def checkout(name: str, folder: Path) -> Path:
     slug, commit = REPOS[name]
     clone = folder / "repos" / name
@@ -121,7 +128,7 @@ async def run(arguments: argparse.Namespace) -> None:
     settings = replace(
         Settings.from_env(),
         database_url=arguments.database,
-        home=arguments.folder / "home" / arguments.database.rsplit("/", 1)[-1],
+        home=home(arguments.folder, arguments.database),
         embedding_provider=arguments.provider,
         embedding_model=arguments.model,
         embedding_dimensions=arguments.dimensions,
@@ -160,9 +167,9 @@ async def run(arguments: argparse.Namespace) -> None:
                 await client.close()
 
     rows: dict[tuple[str, ...], list[Score]] = {}
-    for method, q, form, _, score in results:
+    for method, q, form, _, score in sorted(results, key=lambda result: result[2]):
         rows.setdefault((q.group, form, method), []).append(score)
-    print("\n" + table(dict(sorted(rows.items(), reverse=True)), ("set", "form", "method")))
+    print("\n" + table(rows, ("set", "form", "method")))
     if arguments.save:
         arguments.save.write_text(
             "".join(
@@ -183,11 +190,8 @@ def main() -> None:
     parser.add_argument("--provider", default="google")
     parser.add_argument("--model", default="")
     parser.add_argument("--dimensions", type=int, default=0)
-    parser.add_argument(
-        "--database",
-        default=os.environ.get("COCODE_EVAL_DATABASE_URL", "postgresql://localhost/cocode_evals"),
-    )
-    parser.add_argument("--folder", type=Path, default=Path.home() / ".cache/cocode-evals")
+    parser.add_argument("--database", default=DATABASE)
+    parser.add_argument("--folder", type=Path, default=FOLDER)
     parser.add_argument("--save", type=Path, help="write every ranking to this file")
     asyncio.run(run(parser.parse_args()))
 
