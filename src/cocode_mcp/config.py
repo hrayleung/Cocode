@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,14 +23,27 @@ def _number(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         raise CocodeError(f"{name} must be a number, but it is set to {raw!r}.") from None
-    if value < 0:
-        raise CocodeError(f"{name} cannot be negative, but it is set to {raw!r}.")
+    if not 0 <= value < math.inf:
+        raise CocodeError(f"{name} must be zero or more, but it is set to {raw!r}.")
     return value
 
 
 def _flag(name: str, default: bool) -> bool:
     raw = os.environ.get(name, "").strip().lower()
     return default if not raw else raw in {"1", "true", "yes", "on"}
+
+
+def api_key(*names: str) -> str:
+    """The first of these variables that is set, or an empty string.
+
+    A line break or space in a key would fail deep inside the HTTP client, whose error quotes it.
+    """
+    for name in names:
+        if key := os.environ.get(name, "").strip():
+            if not re.fullmatch(r"[!-~]+", key):
+                raise CocodeError(f"{name} contains spaces or unusual characters. Copy it again.")
+            return key
+    return ""
 
 
 @dataclass(frozen=True)
@@ -58,12 +73,15 @@ class Settings:
         """Read settings. Real environment variables win over .env files."""
         home = Path(os.environ.get("COCODE_HOME") or cls.home).expanduser()
         load_dotenv(home / ".env")
-        load_dotenv()  # the source checkout's .env, when running from one
+        checkout = Path(__file__).parents[2]  # when running from the source code
+        if (checkout / "pyproject.toml").exists():
+            load_dotenv(checkout / ".env")
         env = os.environ.get
         return cls(
             database_url=env("COCOINDEX_DATABASE_URL") or cls.database_url,
             home=home,
-            embedding_provider=(env("EMBEDDING_PROVIDER") or cls.embedding_provider).lower(),
+            embedding_provider=env("EMBEDDING_PROVIDER", "").strip().lower()
+            or cls.embedding_provider,
             embedding_model=env("EMBEDDING_MODEL", ""),
             embedding_dimensions=int(_number("EMBEDDING_DIMENSIONS", 0)),
             rerank=_flag("ENABLE_RERANKER", cls.rerank),

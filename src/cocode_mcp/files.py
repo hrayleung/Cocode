@@ -1,15 +1,18 @@
-"""Which files belong to a repository, and what kind of file each one is."""
+"""Which files belong to a project, and what kind of file each one is."""
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
+import stat
+import subprocess
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePath
 
-from cocoindex.resources.file import FilePathMatcher
 from pathspec import GitIgnoreSpec
+
+from .config import CocodeError
 
 # Files parsed into functions, classes and imports.
 AST_LANGUAGES = {
@@ -34,7 +37,7 @@ AST_LANGUAGES = {
     ".tsx": "tsx",
 }
 
-# Files split by CocoIndex's syntax-aware splitter, without symbol names.
+# Files split as plain text, without symbol names.
 TEXT_LANGUAGES = {
     ".cs": "csharp",
     ".java": "java",
@@ -56,39 +59,24 @@ TEXT_LANGUAGES = {
 
 LANGUAGES = AST_LANGUAGES | TEXT_LANGUAGES
 
-# Never indexed, whatever .gitignore says.
-DEFAULT_EXCLUDES = (
-    # Version control and agent worktrees, which hold whole copies of the repository
-    ".git/",
-    ".svn/",
-    ".hg/",
-    ".claude/worktrees/",
-    # Dependencies
-    "node_modules/",
-    "vendor/",
-    "site-packages/",
-    "dist-packages/",
-    ".venv/",
-    "venv/",
-    # Build output and caches
-    "target/",
-    "dist/",
-    "build/",
-    "out/",
-    "__pycache__/",
-    "*.egg-info/",
-    ".eggs/",
-    ".tox/",
-    ".nox/",
-    ".cache/",
-    ".pytest_cache/",
-    ".mypy_cache/",
-    ".ruff_cache/",
-    ".next/",
-    # Generated files
-    "*.min.js",
-    "pnpm-lock.yaml",
+# Folders that are never searched: version control, dependencies and bundles.
+_NEVER = frozenset({".git", ".svn", ".hg", "node_modules", "vendor", "dist"})
+# Folders with build output and caches. If Git tracks one, it is ordinary source code that happens
+# to have such a name: Next.js keeps its compiler in "build", and CPython has a module "venv".
+_UNLESS_TRACKED = frozenset(
+    {
+        *("target", "build", "out", "__pycache__", ".next", ".eggs"),
+        *(".venv", "venv", "site-packages", "dist-packages", ".tox", ".nox"),
+        *(".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache"),
+    }
 )
+_GENERATED = (".min.js", "pnpm-lock.yaml")
+
+# Would make Git look at another repository than the one it is asked about
+_GIT_OVERRIDES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"}
+
+# Modification time, change time and size. Changes whenever a file does.
+Stamp = tuple[int, int, int]
 
 _CATEGORY_PATTERNS = {
     category: re.compile("|".join(patterns), re.IGNORECASE)
@@ -105,14 +93,14 @@ _CATEGORY_PATTERNS = {
         ),
         "documentation": (
             r"\.(md|mdx|rst)$",
-            r"(^|/)(README|CHANGELOG|CONTRIBUTING|LICENSE)",
+            r"(^|/)(README|CHANGELOG|CONTRIBUTING|LICENSE)[^/.]*$",
             r"(^|/)docs?/",
         ),
         "config": (
             r"\.(ya?ml|toml|json)$",
             r"(^|/)\.[^/]*rc$",
             r"(^|/)\.env",
-            r"(^|/)(Makefile$|Dockerfile|docker-compose)",
+            r"(^|/)(Makefile|Dockerfile|docker-compose)$",
         ),
     }.items()
 }
@@ -133,76 +121,104 @@ def get_language_from_file(filename: str) -> str | None:
     return AST_LANGUAGES.get(PurePath(filename).suffix.lower())
 
 
-class RepoMatcher(FilePathMatcher):
-    """Selects source files, following the repository's own ignore rules.
+def list_files(root: Path, max_bytes: int) -> dict[str, Stamp]:
+    """Every source file of a project, as a path relative to root with its stamp.
 
-    Reads every .gitignore from the root down, plus .git/info/exclude. As in Git, the file
-    closest to the path decides, and '!' brings a path back.
+    In a Git repository, Git decides what is ignored. Links are not followed: they lead to files
+    that are listed anyway, or out of the project.
     """
-
-    def __init__(self, root: Path, max_file_bytes: int) -> None:
-        self._root = root
-        self._max_file_bytes = max_file_bytes
-        self._defaults = GitIgnoreSpec.from_lines(DEFAULT_EXCLUDES)
-        self._local = self._read(root / ".git" / "info" / "exclude")
-        self._specs: dict[str, GitIgnoreSpec | None] = {}
-
-    @staticmethod
-    def _read(path: Path) -> GitIgnoreSpec | None:
+    in_git = any(os.path.exists(folder / ".git") for folder in (root, *root.parents))
+    found: dict[str, Stamp] = {}
+    for path, tracked in _git_files(root) if in_git else _plain_files(root):
+        folders = path.split("/")[:-1]
+        if (
+            os.path.splitext(path)[1].lower() not in LANGUAGES
+            or path.endswith(_GENERATED)
+            or not _NEVER.isdisjoint(folders)
+            or not (tracked or _UNLESS_TRACKED.isdisjoint(folders))
+        ):
+            continue
         try:
-            return GitIgnoreSpec.from_lines(path.read_text(encoding="utf-8").splitlines())
-        except (OSError, UnicodeDecodeError):
-            return None
+            path.encode()  # PostgreSQL cannot store names that are not valid text
+            status = os.lstat(root / path)
+        except (OSError, UnicodeEncodeError):  # OSError: tracked by Git, but deleted
+            continue
+        if stat.S_ISREG(status.st_mode) and status.st_size <= max_bytes:
+            found[path] = (status.st_mtime_ns, status.st_ctime_ns, status.st_size)
+    return found
 
-    def _ignored(self, path: str) -> bool:
-        """Whether a path is ignored. Folders end with a slash."""
-        if self._defaults.match_file(path):
-            return True
+
+def _git_files(root: Path, inside: str = "") -> Iterator[tuple[str, bool]]:
+    """Files that Git does not ignore, and whether it tracks them. Includes submodules."""
+    folder = root / inside
+    command = ["git", "-C", str(folder), "-c", "core.fsmonitor=false", "ls-files", "-z", "-t"]
+    try:
+        result = subprocess.run(
+            [*command, "--stage", "--others", "--exclude-standard"],
+            capture_output=True,
+            env={name: value for name, value in os.environ.items() if name not in _GIT_OVERRIDES},
+        )
+    except FileNotFoundError:
+        raise CocodeError(f"{folder} is in a Git repository, but git is not installed.") from None
+    if result.returncode:
+        problem = result.stderr.decode(errors="replace").strip()
+        raise CocodeError(f"Git could not list the files in {folder}: {problem}")
+    for entry in filter(None, result.stdout.split(b"\0")):
+        # "? path" for a file Git does not know, "H mode object stage<tab>path" for one it tracks
+        tracked = not entry.startswith(b"?")
+        details, _, name = entry[2:].partition(b"\t") if tracked else (b"", b"", entry[2:])
+        path = inside + os.fsdecode(name)
+        if details.startswith(b"160000") or path.endswith("/"):  # a repository of its own
+            path = path.rstrip("/")
+            if _is_separate_project(root / path):
+                yield from _git_files(root, f"{path}/")
+        else:
+            yield path, tracked
+
+
+def _is_separate_project(folder: Path) -> bool:
+    """Whether a repository inside another one is worth searching with it.
+
+    Not if it is a submodule that was never fetched, or a worktree, which is a copy of a project.
+    """
+    marker = folder / ".git"
+    try:
+        return marker.is_dir() or "/worktrees/" not in marker.read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _plain_files(root: Path) -> Iterator[tuple[str, bool]]:
+    """Files of a folder outside Git, without those its .gitignore files name."""
+    rules: dict[str, GitIgnoreSpec] = {}
+
+    def ignored(path: str) -> bool:
+        """Folders end with a slash. The nearest .gitignore decides."""
         cut = len(path) - 1
-        while cut > 0:  # nearest .gitignore first
+        while cut > 0:
             cut = path.rfind("/", 0, cut) + 1
-            folder = path[:cut]
-            if folder not in self._specs:
-                self._specs[folder] = self._read(self._root / folder / ".gitignore")
-            if spec := self._specs[folder]:
+            if spec := rules.get(path[:cut]):
                 verdict = spec.check_file(path[cut:]).include
                 if verdict is not None:
                     return verdict
             cut -= 1
-        return bool(self._local and self._local.match_file(path))
+        return False
 
-    def is_dir_included(self, path: PurePath) -> bool:
-        return path == PurePath(".") or not self._ignored(f"{path.as_posix()}/")
-
-    def is_file_included(self, path: PurePath) -> bool:
-        if path.suffix.lower() not in LANGUAGES or self._ignored(path.as_posix()):
-            return False
+    folders = [""]
+    while folders:
+        folder = folders.pop()
         try:
-            return (self._root / path).stat().st_size <= self._max_file_bytes
+            with os.scandir(root / folder) as found:
+                entries = list(found)
+            if any(entry.name == ".gitignore" for entry in entries):
+                text = (root / folder / ".gitignore").read_text("utf-8-sig", errors="replace")
+                rules[folder] = GitIgnoreSpec.from_lines(text.splitlines())
         except OSError:
-            return False
-
-    def snapshot(self) -> dict[str, tuple[int, int, int]]:
-        """Every source file with its times and size. If two are equal, nothing changed.
-
-        Sees the same files as CocoIndex's walk, including those behind links to folders.
-        """
-        found: dict[str, tuple[int, int, int]] = {}
-        folders: list[tuple[str, frozenset[tuple[int, int]]]] = [("", frozenset())]
-        while folders:
-            folder, above = folders.pop()
-            with contextlib.suppress(OSError):  # a folder that is gone or may not be read
-                here = os.stat(self._root / folder)
-                if (here.st_dev, here.st_ino) in above:  # a link back to where we came from
-                    continue
-                above |= {(here.st_dev, here.st_ino)}
-                with os.scandir(self._root / folder) as entries:
-                    for entry in entries:
-                        path = folder + entry.name
-                        if entry.is_dir():
-                            if not self._ignored(f"{path}/"):
-                                folders.append((f"{path}/", above))
-                        elif self.is_file_included(PurePath(path)) and entry.is_file():
-                            stat = entry.stat()
-                            found[path] = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        return found
+            continue
+        for entry in entries:
+            path = folder + entry.name
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name not in _NEVER | _UNLESS_TRACKED and not ignored(f"{path}/"):
+                    folders.append(f"{path}/")
+            elif not ignored(path):
+                yield path, False

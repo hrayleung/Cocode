@@ -1,4 +1,4 @@
-"""Indexes a folder in a separate process. Used by the tests that need several processes."""
+"""A session in a process of its own. Brings the index up to date once per line it reads."""
 
 import asyncio
 import sys
@@ -17,8 +17,9 @@ async def main(url: str, home: str, repo: str, delay: str) -> None:
     embedder.delay = float(delay)
     indexer = Indexer(Settings(database_url=url, home=Path(home)), pool, embedder)
     print("ready", flush=True)
-    status = await indexer.refresh(repo)
-    print(status.files, status.chunks, bool(status.note), flush=True)
+    while await asyncio.to_thread(sys.stdin.readline):
+        status = await indexer.refresh(repo)
+        print(status.files, status.chunks, bool(status.note), flush=True)
     await indexer.close()
     await pool.close()
 

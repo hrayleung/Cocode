@@ -1,6 +1,7 @@
 """How files are cut into searchable pieces."""
 
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -144,3 +145,53 @@ def test_line_ranges_point_at_the_content():
             ):
                 if shown.strip() not in signatures:
                     assert shown.strip() == lines[row - 1].strip(), f"{path}:{row}"
+
+
+def test_a_class_ends_where_its_last_method_ends():
+    text = "class A:\n    x = 1\n\n    def f(self):\n        y = 2\n        return y\n\n\nZ = 1\n"
+    outline = next(chunk for chunk in chunk_file("a.py", text, 3_000) if chunk.kind == "class")
+    assert (outline.start_line, outline.end_line) == (1, 6)
+    assert outline.content == "class A:\n    x = 1\n\n    def f(self):"
+
+
+def test_data_written_as_text_is_cut_short():
+    text = f'def icon():\n    return "{"iVBORw0KGgo+/" * 5_000}"\n\n\ndef after():\n    return 1\n'
+    icon, after = chunk_file("a.py", text, 3_000)
+    assert len(icon.content) < 120 and icon.content.endswith('..."')
+    assert (after.symbol, after.start_line) == ("after", 5)
+
+
+def test_text_without_a_place_to_split_is_split_anyway():
+    """Services refuse texts over their limit, and Chinese has no spaces between words."""
+    text = (
+        "# Title\n\n"
+        + "数据库连接池的大小决定了服务器可以同时处理多少个请求。" * 400
+        + "\nlast line\n"
+    )
+    chunks = chunk_file("a.md", text, 1_000)
+    assert max(len(chunk.content) for chunk in chunks) <= 1_000
+    assert "".join(chunk.content for chunk in chunks).count("数") == 400
+    assert chunks[0].start_line == 1 and chunks[-1].end_line == 4
+
+
+def test_a_code_span_with_three_ticks_is_not_a_fence():
+    text = "# One\n\n```npm test``` runs it.\n\n" + "word " * 100
+    text += "\n\n# Two\n\n```sh\n# not a heading\n```\n" + "word " * 100
+    assert [chunk.symbol for chunk in chunk_file("a.md", text, 3_000)] == ["One", "Two"]
+
+
+def test_a_huge_generated_file_takes_no_time():
+    text = "\n".join(
+        f"class C{n}:\n    def f{n}(self):\n        return {n}\n" for n in range(8_000)
+    )
+    started = time.perf_counter()
+    assert len(chunk_file("generated.py", text, 3_000)) == 16_000
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("suffix", sorted(LANGUAGES))
+def test_every_language_splits_a_long_file(suffix):
+    text = "\n\n".join(f"line {n} of some text that belongs together" for n in range(300))
+    chunks = chunk_file(f"a{suffix}", text, 1_000)
+    assert len(chunks) > 5 and max(len(chunk.content) for chunk in chunks) <= 1_000
+    assert (chunks[0].start_line, chunks[-1].end_line) == (1, 599)

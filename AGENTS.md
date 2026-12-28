@@ -7,7 +7,7 @@ what it does for its users.
 
 ```bash
 uv sync                                        # set up .venv
-uv run pytest                                  # all tests, about 30 seconds, no keys or network
+uv run pytest                                  # all tests, about a minute, no keys or network
 uv run pytest tests/test_search.py -k tests    # some of them
 uv run ruff check . && uv run ruff format .
 uv run cocode                                  # the server, speaking MCP over stdin and stdout
@@ -24,7 +24,7 @@ Tests start a throwaway PostgreSQL from a local installation that has pgvector, 
 | `server.py` | The two tools, and the text of the answers |
 | `config.py` | Settings, and `CocodeError` |
 | `db.py` | Connecting, shared tables, schema names |
-| `files.py` | Which files count, their language and category |
+| `files.py` | Which files count (Git decides), their language and category |
 | `parsing.py` | tree-sitter: source to symbols and imports |
 | `chunking.py` | Symbols to searchable pieces with exact line numbers |
 | `embeddings.py` | Embedding services, retries, and the cache of vectors |
@@ -51,10 +51,20 @@ Shared tables are in the PostgreSQL schema `cocode`. Each project has its own sc
 - **stdout belongs to the protocol.** Log to stderr.
 - **`CocodeError` messages reach the agent as they are.** Say what to fix, and never include a
   password or key.
-- **`RepoMatcher.snapshot()` must see the same files as CocoIndex's walk.** It decides whether
-  CocoIndex runs at all. A test compares them.
+- **Never send a file that Git ignores.** `files.py` asks Git. Do not go back to reading
+  `.gitignore` files: five subtle cases leaked files that way.
+- **CocoIndex's records may only be open while the lock of the index is held.** On macOS, if a process
+  is killed while another one has them open, that one waits forever.
+- **The lock has a connection of its own.** With one from the pool, eight projects at once used up
+  the pool and waited for each other.
+- **Everything about the table must exist before the first file is indexed,** because questions are
+  answered during a first index. CocoIndex runs attached SQL last.
 - **CocoIndex only logs failures in single files.** `indexing.py` collects them with an exception
-  handler.
+  handler. A batch of texts belongs to many files, so one refused text must not fail the batch.
+- **Do not give the splitter a language.** Its grammars run native code, and some Ruby files made it
+  end the whole process.
+- **Sort keys before writing to shared tables.** Sessions that lock the same rows in another order
+  deadlock.
 - **Ranking constants come from measurements.** Change them only with `evals/`: tune with
   `--half tuning`, then look at `--half held-out` once.
 

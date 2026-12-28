@@ -151,16 +151,17 @@ Put them in `~/.cocode/.env`, or in the environment, which wins.
 
 Python, JavaScript, TypeScript, Go, Rust, C and C++ are split into functions and classes with
 tree-sitter, and their imports are followed. C#, Java, Kotlin, PHP, Ruby, Scala, Swift, shell, SQL,
-Svelte, Vue, TOML and YAML are split at syntax boundaries, and Markdown by heading.
+Svelte, Vue, TOML and YAML are split at blank lines, and Markdown by heading.
 
-Every `.gitignore` is respected, including nested ones, and so is `.git/info/exclude`. Dependencies,
-build output and files over 500 KB are skipped.
+**What Git ignores is never read or sent.** Cocode asks Git itself which files those are, so your
+global rules count too. In folders outside Git, it follows their `.gitignore` files. Also skipped are
+dependencies, build output that Git does not track, links, and files over 500 KB.
 
 ## How it works
 
 1. **Changes.** [CocoIndex](https://cocoindex.io) keeps track of every file and processes only what
-   is new, changed or gone. After the first search of a session, checking 3,000 unchanged files
-   takes 0.2 s.
+   is new, changed or gone. Checking 3,000 unchanged files takes 0.1 s, and updating the index after
+   an edit 0.6 s.
 2. **Pieces.** Each function becomes one piece, and each class an outline of its methods. The code
    in between, such as imports and constants, becomes pieces too.
 3. **Storage.** Pieces, vectors and a word index live in PostgreSQL, in one schema per project.

@@ -1,15 +1,15 @@
 """Cuts a file into the pieces that are embedded, searched and shown.
 
 Code becomes whole functions, plus an outline of each class and whatever sits between them.
-Documentation becomes sections. Everything else goes through CocoIndex's syntax-aware splitter.
+Documentation becomes sections. Whatever is too long is split at blank lines and the like.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
-from itertools import pairwise
+from dataclasses import dataclass, field
+from itertools import islice, pairwise, takewhile
 from pathlib import PurePath
 
 from cocoindex.ops.text import RecursiveSplitter
@@ -25,6 +25,11 @@ _CONTAINERS = {"class", "interface", "enum", "type"}
 _MIN_RUN = 40  # smaller scraps of module-level code are gathered into one chunk
 _MIN_SECTION = 400  # shorter documentation sections are joined with the next one
 
+# Images, fonts and the like, written into the source as text. Nobody searches for their content
+_BLOB = re.compile(r"[\w+/=\\.,:%#-]{400,}", re.ASCII)
+
+# Only used for plain text. Its grammars for programming languages run native code that can end the
+# whole process, as some Ruby files showed, and the results are not better with them
 _splitter = RecursiveSplitter()
 
 
@@ -50,20 +55,25 @@ class _Unit:
 
 @dataclass
 class _Draft:
-    """A chunk before its size is checked. rows[i] is the source line of lines[i]."""
+    """A chunk before its size is checked. rows[i] is the source line of lines[i].
+
+    folded holds the last source line of each member that is reduced to its first one.
+    """
 
     kind: str
     lines: list[str]
     rows: list[int]
+    folded: dict[int, int] = field(default_factory=dict)
     symbol: str = ""
     signature: str = ""
     is_test: bool = False
 
 
 def chunk_file(path: str, text: str, max_chars: int) -> list[Chunk]:
-    """Split one file. Pieces longer than max_chars are split again at syntax boundaries."""
+    """Split one file. No piece is longer than max_chars."""
     suffix = PurePath(path).suffix.lower()
     language = LANGUAGES[suffix]
+    text = _BLOB.sub(lambda blob: f"{blob[0][:60]}...", text)
     lines = text.split("\n")
     if suffix in AST_LANGUAGES:
         drafts: Iterable[_Draft] = _code(lines, extract_symbols(text, language, path), language)
@@ -71,24 +81,26 @@ def chunk_file(path: str, text: str, max_chars: int) -> list[Chunk]:
         drafts = _sections(lines)
     else:
         drafts = [_Draft("text", lines, list(range(1, len(lines) + 1)))]
-    return [chunk for draft in drafts for chunk in _fit(draft, language, max_chars)]
+    return [chunk for draft in drafts for chunk in _fit(draft, max_chars)]
 
 
 def _code(lines: list[str], symbols: list[Symbol], language: str) -> Iterator[_Draft]:
     units = _units(lines, symbols, language)
     covered: set[int] = set()
-    for unit in units:
+    for position, unit in enumerate(units, 1):
         covered.update(range(unit.start, unit.end + 1))
         symbol = unit.symbol
-        members = [u for u in units if u is not unit and unit.start < u.start <= unit.end]
-        if symbol.symbol_type not in _CONTAINERS:
-            members = []
+        members: list[_Unit] = []
+        if symbol.symbol_type in _CONTAINERS:
+            later = islice(units, position, None)
+            members = list(takewhile(lambda member, end=unit.end: member.start <= end, later))
         text, rows = _outline(lines, unit, members)
         name = symbol.symbol_name
         yield _Draft(
             kind=symbol.symbol_type,
             lines=text,
             rows=rows,
+            folded={member.symbol.line_start: member.end for member in members},
             symbol=f"{symbol.parent_symbol}.{name}" if symbol.parent_symbol else name,
             signature=symbol.signature,
             is_test=symbol.category == "test",
@@ -172,9 +184,9 @@ def _sections(lines: list[str]) -> Iterator[_Draft]:
     fence = ""
     for row, line in enumerate(lines, 1):
         stripped = line.strip()
-        if marker := re.match(r"(`{3,}|~{3,})", stripped):
+        if marker := re.match(r"(`{3,})[^`]*$|(~{3,})", stripped):
             if not fence:
-                fence = marker[1]
+                fence = marker[1] or marker[2]
             elif stripped.startswith(fence):
                 fence = ""
         elif not fence and (heading := re.match(r"#{1,6}\s+(.+?)\s*#*$", line)):
@@ -191,7 +203,7 @@ def _sections(lines: list[str]) -> Iterator[_Draft]:
         first, title = end, ""
 
 
-def _fit(draft: _Draft, language: str, max_chars: int) -> Iterator[Chunk]:
+def _fit(draft: _Draft, max_chars: int) -> Iterator[Chunk]:
     """Trim blank edges, and split a piece that is too long to embed well."""
     filled = [i for i, line in enumerate(draft.lines) if line.strip()]
     if not filled:
@@ -200,21 +212,23 @@ def _fit(draft: _Draft, language: str, max_chars: int) -> Iterator[Chunk]:
     rows = draft.rows[filled[0] : filled[-1] + 1]
     content = "\n".join(lines)
     if len(content) <= max_chars:
-        parts = [(0, len(lines) - 1, content)]
+        parts = [(0, content)]
     else:
         parts = [
-            (part.start.line - 1, part.end.line - 1, part.text)
-            for part in _splitter.split(
-                content, chunk_size=max_chars, chunk_overlap=0, language=language
-            )
+            (part.start.line - 1, part.text)
+            for part in _splitter.split(content, chunk_size=max_chars, chunk_overlap=0)
         ]
-    for first, last, text in parts:
-        yield Chunk(
-            kind=draft.kind,
-            symbol=draft.symbol,
-            signature=draft.signature,
-            start_line=rows[first],
-            end_line=rows[last],
-            content=text,
-            is_test=draft.is_test,
-        )
+    for first, text in parts:
+        for start in range(0, len(text), max_chars):  # once, unless there is no place to split
+            piece = text[start : start + max_chars]
+            row = first + text.count("\n", 0, start)
+            end = rows[row + piece.count("\n")]
+            yield Chunk(
+                kind=draft.kind,
+                symbol=draft.symbol,
+                signature=draft.signature,
+                start_line=rows[row],
+                end_line=draft.folded.get(end, end),
+                content=piece,
+                is_test=draft.is_test,
+            )

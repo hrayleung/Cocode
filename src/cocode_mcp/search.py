@@ -115,7 +115,8 @@ class Searcher:
         include_tests: bool = False,
     ) -> Answer:
         """Find up to `limit` files. Without the embedding service, only by words."""
-        words = " ".join([question, *identifiers])
+        question = question.replace("\0", " ")  # which PostgreSQL does not accept
+        words = " ".join([question, *identifiers]).replace("\0", " ")
         by_meaning, by_words = await asyncio.gather(
             self._by_meaning(status, question),
             self._by_words(status, words),

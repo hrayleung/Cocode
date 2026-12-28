@@ -29,23 +29,23 @@ for third, and so on.
 | 0.1.2 | 0.47 | 21% | 100% |
 | 0.1.2 with its reranker | 0.77 | 67% | 100% |
 | 0.2, only words | 0.84 | 75% | 100% |
-| 0.2, only meaning | 0.86 | 75% | 100% |
+| 0.2, only meaning | 0.89 | 79% | 100% |
 | **0.2** | **0.91** | **83%** | **100%** |
-| 0.2 with the reranker | 0.92 | 83% | 100% |
+| 0.2 with the reranker | 0.91 | 83% | 100% |
 | **Commit messages** | | | |
 | 0.1.2 | 0.69 | 56% | 90% |
 | 0.1.2 with its reranker | 0.72 | 62% | 90% |
-| 0.2, only words | 0.68 | 57% | 82% |
-| 0.2, only meaning | 0.80 | 70% | 94% |
+| 0.2, only words | 0.70 | 59% | 83% |
+| 0.2, only meaning | 0.79 | 69% | 93% |
 | **0.2** | **0.83** | **74%** | **94%** |
-| 0.2 with the reranker | 0.86 | 79% | 96% |
+| 0.2 with the reranker | 0.85 | 78% | 96% |
 | **Commit messages without names** | | | |
 | 0.1.2 | 0.57 | 46% | 71% |
 | 0.1.2 with its reranker | 0.62 | 54% | 77% |
-| 0.2, only words | 0.57 | 42% | 76% |
-| 0.2, only meaning | 0.62 | 52% | 77% |
+| 0.2, only words | 0.59 | 46% | 77% |
+| 0.2, only meaning | 0.61 | 51% | 76% |
 | **0.2** | **0.66** | **56%** | **81%** |
-| 0.2 with the reranker | 0.68 | 59% | 82% |
+| 0.2 with the reranker | 0.68 | 58% | 82% |
 
 0.1.2 is the published package, asked through its own tool. It used Mistral's `codestral-embed`, and
 Cohere's `rerank-v3.5` where it says reranker. 0.2 used its defaults.
@@ -84,6 +84,8 @@ the sets from 0.82 to 0.84.
 
 - Longer vectors, more candidates per search, and other weights for names and paths.
 - Leaving out import blocks and other small pieces.
+- Splitting long pieces with a grammar of the language instead of at blank lines. There was no
+  difference, and CocoIndex's grammar for Ruby ended the whole process on some files.
 - PostgreSQL's `ts_rank` instead of BM25: 0.01 worse. `ts_rank_cd` with one word at a time gives
   BM25's counts at the same speed.
 - Letting the reranker decide the order. As a third vote it adds 0.02, and it moved 15 answers up and
@@ -98,10 +100,11 @@ service takes.
 
 | | |
 |---|---|
-| First index | 30 s |
-| First search of a session, nothing changed | 1.6 s |
-| Checking for changes after that | 0.2 s |
-| Search | 28 ms, 95% under 105 ms |
+| First index | 22 s |
+| First check for changes in a session | 0.6 s |
+| Later checks | 0.1 s |
+| Update after one file was edited | 0.6 s |
+| Search | 31 ms, 95% under 101 ms |
 
 ## The agent
 

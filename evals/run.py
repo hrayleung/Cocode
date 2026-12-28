@@ -143,6 +143,17 @@ async def run(arguments: argparse.Namespace) -> None:
         if arguments.half == "all" or q.held_out == (arguments.half == "held-out")
     ]
     results = []
+    slots = asyncio.Semaphore(8)
+
+    async def ask(searcher: Searcher, status: IndexStatus, q: Question, form: str) -> tuple:
+        text = q.question if form == "as written" else q.plain
+        async with slots:
+            answer = await searcher.search(status, text, limit=LIMIT)
+        if answer.note:
+            raise SystemExit(f"The results would be wrong. {answer.note}")
+        found = [file.path for file in answer.files]
+        return q, form, found, Score.of(found, q.files)
+
     try:
         for name in arguments.repos:
             status = await indexer.refresh(checkout(name, arguments.folder), patience=3600)
@@ -151,14 +162,16 @@ async def run(arguments: argparse.Namespace) -> None:
                 searcher = METHODS[method](
                     settings, pool, embedder, reranker if method == "reranked" else None
                 )
-                for q in (q for q in asked if q.repo == name):
-                    # Questions written by hand contain no names to begin with
-                    for form in ("as written", "no names")[: 1 if q.symbol else 2]:
-                        text = q.question if form == "as written" else q.plain
-                        found = [
-                            f.path for f in (await searcher.search(status, text, limit=LIMIT)).files
-                        ]
-                        results.append((method, q, form, found, Score.of(found, q.files)))
+                # Questions written by hand contain no names to begin with
+                answers = await asyncio.gather(
+                    *(
+                        ask(searcher, status, q, form)
+                        for q in asked
+                        if q.repo == name
+                        for form in ("as written", "no names")[: 1 if q.symbol else 2]
+                    )
+                )
+                results += [(method, *answer) for answer in answers]
     finally:
         await indexer.close()
         await pool.close()

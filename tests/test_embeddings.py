@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from cocode_mcp.config import CocodeError, Settings
-from cocode_mcp.embeddings import PROVIDERS, Embedder, VectorCache
+from cocode_mcp.embeddings import PROVIDERS, Embedder, LastingError, VectorCache
 
 KEYS = ("GOOGLE_API_KEY", "GEMINI_API_KEY", "MISTRAL_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY")
 
@@ -52,10 +52,11 @@ async def test_every_text_gets_its_own_vector_in_order():
         seen.append(json.loads(request.content)["requests"])
         return google_reply(request)
 
-    texts = ["x" * n for n in range(1, 251)]
-    vectors = await google(handler).documents(texts)
-    assert vectors[:, 0].tolist() == list(range(1, 251))
-    assert sorted(len(batch) for batch in seen) == [50, 100, 100]  # Google allows 100 per batch
+    embedder = google(handler)
+    batches = list(embedder.batches(["x" * n for n in range(1, 251)]))
+    assert [len(batch) for batch in batches] == [100, 100, 50]  # Google allows 100 per batch
+    vectors = [await embedder.documents(batch) for batch in batches]
+    assert np.concatenate(vectors)[:, 0].tolist() == list(range(1, 251))
     assert all(len(item["content"]["parts"]) == 1 for batch in seen for item in batch)
 
 
@@ -119,15 +120,69 @@ async def test_temporary_errors_are_retried(no_waiting):
     assert [int(wait) for wait in no_waiting] == [1, 7, 23]
 
 
-async def test_one_bad_text_does_not_fail_its_neighbours():
+async def test_a_wrong_setting_does_not_cause_a_request_per_text():
+    calls = []
+
     def handler(request):
-        texts = [i["content"]["parts"][0]["text"] for i in json.loads(request.content)["requests"]]
-        if any(len(text) > 50 for text in texts) and len(texts) > 1:
-            return httpx2.Response(400, text="input too long")
+        calls.append(1)
+        return httpx2.Response(400, json={"error": {"message": "no such setting"}})
+
+    embedder = google(handler)
+    for _ in range(100):  # what happens when every batch was halved down to single texts
+        with pytest.raises(CocodeError, match="no such setting"):
+            await embedder.documents(["a"])
+    assert len(calls) == 5 and isinstance(embedder.failure, LastingError)
+
+
+async def test_an_outage_ends_with_the_right_error():
+    """Errors of both kinds in a row used to end in 'AssertionError: unreachable'."""
+    replies = [httpx2.Response(503)] * 3
+
+    def handler(request):
+        if replies:
+            return replies.pop()
+        raise httpx2.ReadTimeout("too slow")
+
+    with pytest.raises(LastingError, match=r"Could not reach Google \(ReadTimeout\)"):
+        await google(handler).documents(["a"])
+    with pytest.raises(LastingError, match=r"Google returned an error \(503\)"):
+        await google(lambda _: httpx2.Response(503)).documents(["a"])
+
+
+async def test_questions_do_not_queue_behind_indexing():
+    release = asyncio.Event()
+
+    async def handler(request):
+        if b"task: code retrieval" not in request.content:
+            await release.wait()
         return google_reply(request)
 
-    vectors = await google(handler).documents(["a", "b" * 60, "cc", "ddd"])
-    assert vectors[:, 0].tolist() == [1, 60, 2, 3]
+    embedder = google(handler)
+    indexing = [asyncio.create_task(embedder.documents([str(n)])) for n in range(8)]
+    await asyncio.wait_for(embedder.query("anything"), timeout=2)
+    release.set()
+    await asyncio.gather(*indexing)
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"), [("secret\n", None), ("  secret ", None), ("se cret", "unusual")]
+)
+def test_keys_with_stray_characters(monkeypatch, value, problem):
+    """The HTTP client's own error would show the key."""
+    monkeypatch.setenv("GOOGLE_API_KEY", value)
+    if problem is None:
+        assert Embedder.from_settings(Settings())._headers == {"x-goog-api-key": "secret"}
+        return
+    with pytest.raises(CocodeError, match=problem) as error:
+        Embedder.from_settings(Settings())
+    assert "cret" not in str(error.value)
+
+
+async def test_the_provider_explains_a_refused_key():
+    message = "Generative Language API has not been used in project 1. Enable it for secret."
+    embedder = google(lambda _: httpx2.Response(403, json={"error": {"message": message}}))
+    with pytest.raises(LastingError, match=r"Check .*KEY\. Generative .* Enable it for \.\.\.\."):
+        await embedder.documents(["a"])
 
 
 async def test_a_rejected_key_stops_everything_at_once():
@@ -211,3 +266,29 @@ async def test_cache_with_simultaneous_requests(pool, embedder):
     results = await asyncio.gather(*(cache.documents(["same text"]) for _ in range(8)))
     assert len(results) == 8
     assert await pool.fetchval("SELECT count(*) FROM cocode.embedding_cache") == 1
+
+
+async def test_vectors_that_were_paid_for_are_kept(pool, embedder):
+    """If one of several requests fails, the others still count."""
+    embedder.refuse = "bad"
+    texts = [f"text {n}" for n in range(250)] + ["bad"]
+    with pytest.raises(CocodeError, match="refuses a text"):
+        await VectorCache(pool, embedder).documents(texts)
+    assert await pool.fetchval("SELECT count(*) FROM cocode.embedding_cache") == 200
+
+
+async def test_sessions_with_the_same_code_do_not_deadlock(pool, embedder):
+    """As when two worktrees of one project are indexed at the same time."""
+    await pool.execute(
+        """
+        CREATE FUNCTION dawdle() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN PERFORM pg_sleep(0.002); RETURN NEW; END $$;
+        CREATE TRIGGER dawdle BEFORE INSERT OR UPDATE ON cocode.embedding_cache
+        FOR EACH ROW EXECUTE FUNCTION dawdle();
+        """
+    )
+    texts = [f"text {n}" for n in range(60)]
+    for _ in range(2):  # first the vectors are new, then they only have to be marked as used
+        both = (VectorCache(pool, embedder).documents(order) for order in (texts, texts[::-1]))
+        assert [len(vectors) for vectors in await asyncio.gather(*both)] == [60, 60]
+        await pool.execute("UPDATE cocode.embedding_cache SET used_on = used_on - 1")

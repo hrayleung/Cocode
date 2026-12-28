@@ -97,7 +97,14 @@ async def test_limit_and_neighbours(ask):
 
 @pytest.mark.parametrize(
     "question",
-    ["the of and", "???", "'; DROP TABLE x; --", "c:\\temp\\x 'quoted' & | ! ( )", "日本語"],
+    [
+        "the of and",
+        "???",
+        "'; DROP TABLE x; --",
+        "c:\\temp\\x 'quoted' & | ! ( )",
+        "日本語",
+        "nul\0byte",
+    ],
 )
 async def test_odd_questions_do_not_fail(ask, question):
     assert len(await ask(question)) <= 8

@@ -8,6 +8,7 @@ import re
 import sys
 from pathlib import Path
 
+import asyncpg
 from mcp import Client, StdioServerParameters
 
 from cocode_mcp.config import Settings
@@ -110,6 +111,28 @@ def test_the_limit_is_never_exceeded():
         )
 
 
+def test_matches_are_never_listed_under_another_file():
+    """When only the heading of a file no longer fits, its matches must go too."""
+
+    def file(number):
+        hit = Hit(1, "", "", "python", "function", f"in_{number}", "", 1, 9, "x" * 300)
+        return FileResult(f"{'long/' * 12}{number}.py", [hit])
+
+    status = IndexStatus("s", Path("/project"), 1, 30, 30)
+    files = [file(number) for number in range(30)]
+    for budget in range(500, len(render(status, files, 1_000_000)), 7):
+        for block in render(status, files, budget).split("\n## ")[1:]:
+            number = re.search(r"(\d+)\.py", block)[1]
+            assert set(re.findall(r"in_(\d+)", block)) <= {number}
+
+
+def test_code_with_fences_stays_in_one_block():
+    code = 'def f():\n    """Example:\n    ```\n    f()\n    ```\n    """'
+    hit = Hit(1, "a.py", "", "python", "function", "f", "", 1, 6, code)
+    text = render(IndexStatus("s", Path("/p"), 1, 1, 1), [FileResult("a.py", [hit])], 5_000)
+    assert f"````python\n{code}\n````" in text
+
+
 @with_client
 async def test_progress_grows(client, embedder, repo):
     embedder.delay = 2.2
@@ -168,6 +191,37 @@ async def test_an_answer_without_the_embedding_service_says_so(client, embedder,
     failed, text = await ask(client, "total price", repo)
     assert not failed and "def total_price" in text
     assert "\nNote: The fake provider is offline." in text
+
+
+@with_client
+async def test_every_error_names_its_cause(client, repo, monkeypatch):
+    """By default the SDK only says that the tool failed."""
+    await ask(client, "price", repo)
+    for error, expected in (
+        (asyncpg.ConnectionDoesNotExistError("closed"), "PostgreSQL was lost (closed). Ask"),
+        (asyncpg.DiskFullError("no space left"), "DiskFullError: no space left"),
+        (asyncpg.UndefinedTableError("no table"), "is being rebuilt. Ask again in a moment"),
+        (PermissionError(13, "not allowed", "/x"), "not allowed: '/x'"),
+        (KeyError("mystery"), "Cocode has a bug here. KeyError: 'mystery'"),
+    ):
+
+        async def fail(*_args, _error=error, **_options):
+            raise _error
+
+        with monkeypatch.context() as patched:
+            patched.setattr("cocode_mcp.search.Searcher.search", fail)
+            failed, text = await ask(client, "price", repo)
+        assert failed and expected in text
+    assert (await ask(client, "price", repo))[0] is False
+
+
+async def test_tidying_up_is_no_reason_to_fail(settings, embedder, repo, monkeypatch):
+    async def fail(_self):
+        raise PermissionError(13, "not allowed")
+
+    monkeypatch.setattr("cocode_mcp.indexing.Indexer.forget_deleted_projects", fail)
+    async with Client(create_server(Engine(settings, embedder)), raise_exceptions=True) as client:
+        assert (await ask(client, "price", repo))[0] is False
 
 
 async def test_recovers_once_postgres_is_back(settings, embedder, repo):

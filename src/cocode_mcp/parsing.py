@@ -108,6 +108,8 @@ _WRAPPERS = {
     "type_declaration",
     "template_declaration",
 }
+_BARE_DECLARATORS = {"reference_declarator", "parenthesized_declarator", "attributed_declarator"}
+_RUST_TYPES = {"reference_type", "generic_type", "scoped_type_identifier"}
 _COMMENTS = {"comment", "line_comment", "block_comment"}
 _CLASS_LIKE = {
     "class_definition",
@@ -180,6 +182,8 @@ def extract_symbols(content: str, language: str, filename: str) -> list[Symbol]:
     """Return every function, class, method and type in a file, in source order."""
     if language == "typescript" and filename.lower().endswith(".tsx"):
         language = "tsx"
+    if language == "c" and filename.lower().endswith(".h"):
+        language = "cpp"  # may be either, and C++ includes C
     if language not in _GRAMMARS or not content.strip():
         return []
     in_test_file = categorize_file(filename) == "test"
@@ -209,16 +213,38 @@ def extract_symbols(content: str, language: str, filename: str) -> list[Symbol]:
 
 
 def _name(node: Node) -> str:
-    name = node.child_by_field_name("name")
-    if name is None and (declarator := node.child_by_field_name("declarator")):
-        name = _declared_name(declarator)  # C and C++ bury the name in pointer declarators
-    return _text(name).rpartition("::")[2]
+    if name := node.child_by_field_name("name"):
+        return _unwrapped(name)[1]
+    if node.child_by_field_name("declarator"):
+        return _declared(node)[1]
+    return ""  # struct { int x; } point;
 
 
-def _declared_name(node: Node | None) -> Node | None:
-    while node and (inner := node.child_by_field_name("declarator")):
+def _declared(node: Node) -> tuple[str, str]:
+    """Class and name of a C or C++ function: 'T& Box<T>::get()' declares ('Box', 'get').
+
+    The name is buried in the declarators for what the function returns.
+    """
+    inner = node.child_by_field_name("declarator")
+    while inner and inner.type != "operator_cast":
         node = inner
-    return node
+        inner = node.child_by_field_name("declarator")
+        if inner is None and node.type in _BARE_DECLARATORS and node.named_children:
+            inner = node.named_children[-1]
+    return _unwrapped(inner or node)
+
+
+def _unwrapped(name: Node) -> tuple[str, str]:
+    """Class and plain name, without what C++ adds: 'outer::Box<int>::get<T>' is ('Box', 'get')."""
+    owner = ""
+    while name.type == "qualified_identifier" and (inner := name.child_by_field_name("name")):
+        owner = re.split(r"[<\s]", _text(name.child_by_field_name("scope")))[0]
+        name = inner
+    if name.type in {"template_type", "template_function", "template_method"}:
+        name = name.child_by_field_name("name") or name
+    if name.type == "operator_cast":
+        return owner, f"operator {_text(name.child_by_field_name('type'))}"
+    return owner, " ".join(_text(name).split())
 
 
 def _kind(node: Node, name: str) -> str:
@@ -243,10 +269,13 @@ def _outer(node: Node) -> Node:
 
 
 def _first_line(outer: Node) -> int:
-    """First line of a definition, counting Rust attributes, which sit beside it in the tree."""
+    """First line of a definition, with what sits beside it in the tree.
+
+    That is Rust's attributes, and the decorators of TypeScript methods.
+    """
     row = outer.start_point.row
     previous = outer.prev_named_sibling
-    while previous and previous.type == "attribute_item":
+    while previous and previous.type in {"attribute_item", "decorator"}:
         row = previous.start_point.row
         previous = previous.prev_named_sibling
     return row + 1
@@ -257,15 +286,18 @@ def _owner(node: Node) -> str | None:
     if receiver := node.child_by_field_name("receiver"):  # Go: func (u *User) Name()
         names = [n for n in _walk(receiver) if n.type == "type_identifier"]
         return _text(names[0]) if names else None
-    if declarator := node.child_by_field_name("declarator"):  # C++: void Foo::bar()
-        scope = _text(_declared_name(declarator)).rpartition("::")[0]
-        if scope:
-            return scope.rpartition("::")[2]
+    if node.child_by_field_name("declarator") and (owner := _declared(node)[0]):
+        return owner  # C++: void Foo::bar()
     parent = node.parent
     while parent:
         if parent.type in _CLASS_LIKE:
-            field = "type" if parent.type == "impl_item" else "name"
-            return re.split(r"[<\s]", _text(parent.child_by_field_name(field)))[0] or None
+            if parent.type == "impl_item":  # Rust: impl Shape for &shapes::Point<T>
+                name = parent.child_by_field_name("type")
+                while name and name.type in _RUST_TYPES:
+                    name = name.child_by_field_name("type") or name.child_by_field_name("name")
+                return _text(name) or None
+            name = parent.child_by_field_name("name")
+            return _unwrapped(name)[1] if name else None
         if parent.type in _FUNCTION_LIKE:
             return None
         parent = parent.parent

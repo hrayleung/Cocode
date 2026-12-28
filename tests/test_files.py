@@ -1,8 +1,12 @@
-"""Unit tests for file categorizer."""
+"""Which files are searched, and what kind each one is."""
+
+import os
+import subprocess
 
 import pytest
 
-from cocode_mcp.files import categorize_file
+from cocode_mcp.config import CocodeError
+from cocode_mcp.files import categorize_file, list_files
 
 
 class TestFileCategorizerDetection:
@@ -172,3 +176,124 @@ class TestFileCategorizerDetection:
     def test_windows_paths(self):
         assert categorize_file("src\\tests\\test_manager.py") == "test"
         assert categorize_file("docs\\api\\endpoints.md") == "documentation"
+
+
+def git(folder, *command):
+    """Run Git without the settings of whoever runs the tests."""
+    isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    allow = ["-c", "protocol.file.allow=always"]
+    subprocess.run(
+        ["git", "-C", folder, *identity, *allow, *command],
+        check=True,
+        capture_output=True,
+        env={**os.environ, **isolated},
+    )
+
+
+def write(root, files):
+    for name, content in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        data = content if isinstance(content, bytes) else content.encode()
+        (root / name).write_bytes(data)
+    return root
+
+
+@pytest.fixture
+def project(tmp_path):
+    (tmp_path / "project").mkdir()
+    git(tmp_path / "project", "init")
+    return tmp_path / "project"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["app/license_check.py", "dockerfile_parser.py", "docker-compose/up.go", "licenses/check.go"],
+)
+def test_code_is_not_judged_by_the_start_of_its_name(path):
+    assert categorize_file(path) == "implementation"
+
+
+class TestListing:
+    """Nothing that Git ignores may be sent to an embedding service."""
+
+    @pytest.mark.parametrize(
+        "rules",
+        [
+            b"secrets/\n",
+            b"\xef\xbb\xbfsecrets/\n",  # starts with a byte order mark
+            "# réglages\nsecrets/\n".encode("latin-1"),
+            b"secrets/\r\n",
+            b"secrets/\n!app/\n",  # must not bring back a folder inside app/
+        ],
+    )
+    def test_ignored_files_are_left_out(self, project, rules):
+        write(project, {"app/a.py": "", "secrets/k.py": "", "app/secrets/k.py": ""})
+        write(project, {".gitignore": rules})
+        assert set(list_files(project, 1_000)) == {"app/a.py"}
+        assert set(list_files(project / "app", 1_000)) == {"a.py"}  # rules from above still count
+        assert list_files(project / "secrets", 1_000) == {}
+
+    def test_rules_outside_the_project_files(self, project, tmp_path):
+        write(project, {"a.py": "", ".git/info/exclude": "notes.py\n"})
+        git(project, "add", ".")
+        git(project, "commit", "-m", "first")
+        git(project, "worktree", "add", tmp_path / "copy")
+        for folder in (project, tmp_path / "copy"):
+            write(folder, {"notes.py": "password = 1\n"})
+            assert set(list_files(folder, 1_000)) == {"a.py"}
+
+    def test_build_folders_are_source_code_if_git_tracks_them(self, project):
+        write(project, {"src/build/compile.ts": "", "vendor/lib.go": "", "a.min.js": ""})
+        git(project, "add", ".")
+        write(project, {"build/out.js": "", "node_modules/x/index.js": ""})
+        assert set(list_files(project, 1_000)) == {"src/build/compile.ts"}
+
+    def test_submodules_count_and_worktrees_do_not(self, project, tmp_path):
+        library = write(tmp_path / "library", {"lib.py": ""})
+        git(library, "init")
+        git(library, "add", ".")
+        git(library, "commit", "-m", "first")
+        write(project, {"a.py": ""})
+        git(project, "submodule", "add", library, "libs/library")
+        git(project, "add", ".")
+        git(project, "commit", "-m", "first")
+        git(project, "worktree", "add", project / "trees" / "copy")
+        assert set(list_files(project, 1_000)) == {"a.py", "libs/library/lib.py"}
+
+    def test_what_is_no_plain_file(self, project, tmp_path):
+        outside = write(tmp_path / "outside", {"private.py": ""})
+        write(project, {"a.py": "", "large.py": "#" * 2_000, "gone.py": "", "notes.txt": ""})
+        git(project, "add", ".")
+        (project / "gone.py").unlink()
+        (project / "link.py").symlink_to(outside / "private.py")
+        (project / "folder").symlink_to(outside)
+        (project / "loop").symlink_to(project / "loop")
+        assert set(list_files(project, 1_000)) == {"a.py"}
+
+    def test_outside_git(self, tmp_path):
+        files = {
+            "app/a.py": "",
+            "app/build/x.py": "",
+            "app/generated.py": "",
+            "app/keep/generated.py": "",
+            "secrets/k.py": "",
+            ".gitignore": b"\xef\xbb\xbfsecrets/\ngenerated.py\n",
+            "app/keep/.gitignore": "!generated.py\n",
+        }
+        root = write(tmp_path / "plain", files)
+        (root / "loop").symlink_to(root)
+        assert set(list_files(root, 1_000)) == {"app/a.py", "app/keep/generated.py"}
+
+    def test_any_change_shows(self, project):
+        write(project, {"a.py": "1"})
+        before = list_files(project, 1_000)
+        status = (project / "a.py").stat()
+        (project / "a.py").write_text("2")  # as when unpacking a release: same size and time
+        os.utime(project / "a.py", ns=(status.st_atime_ns, status.st_mtime_ns))
+        assert list_files(project, 1_000) != before
+
+    def test_trouble_with_git_is_explained(self, project):
+        (project / ".git" / "index").write_bytes(b"not an index")
+        with pytest.raises(CocodeError, match="Git could not list the files in .*index file"):
+            list_files(project, 1_000)

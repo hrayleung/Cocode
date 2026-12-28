@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Sequence
 
 import httpx2
 
-from .config import CocodeError, Settings
+from .config import CocodeError, Settings, api_key
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ class Reranker:
     def from_settings(cls, settings: Settings) -> Reranker | None:
         if not settings.rerank:
             return None
-        key = os.environ.get("COHERE_API_KEY", "")
+        key = api_key("COHERE_API_KEY")
         if not key:
             raise CocodeError("ENABLE_RERANKER is on, but COHERE_API_KEY is not set.")
         return cls(key, settings.rerank_model)

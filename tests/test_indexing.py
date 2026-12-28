@@ -1,17 +1,18 @@
 """The index follows the files, whatever happens to them or to the processes reading them."""
 
 import asyncio
+import os
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from cocoindex.connectors import localfs
 
 from cocode_mcp import db
 from cocode_mcp.config import CocodeError, Settings
-from cocode_mcp.files import RepoMatcher
 from cocode_mcp.indexing import Indexer
+from cocode_mcp.search import Searcher
 
 from .conftest import FakeEmbedder
 
@@ -51,55 +52,6 @@ async def test_cocoindex_is_not_even_asked_when_nothing_changed(indexer, repo, m
     first = await indexer.refresh(repo)
     monkeypatch.setattr(indexer, "_update", None)  # calling it would fail
     assert await indexer.refresh(repo) == first
-
-
-async def test_the_shortcut_sees_the_same_files_as_cocoindex(tmp_path):
-    """Otherwise a change in a file that only CocoIndex sees would go unnoticed."""
-    root, outside = tmp_path / "project", tmp_path / "shared"
-    files = {
-        root / ".gitignore": "build/\n*.gen.py\n/local.py\n!keep.gen.py\n",
-        root / "local.py": "",
-        root / "app" / "local.py": "",
-        root / "app" / "a.gen.py": "",
-        root / "app" / "keep.gen.py": "",
-        root / "app" / ".gitignore": "!a.gen.py\nsecret/\n",
-        root / "app" / "secret" / "s.py": "",
-        root / "app" / "build" / "out.py": "",
-        root / "app" / "notes.txt": "",
-        root / "node_modules" / "x" / "index.js": "",
-        root / "large.py": "#" * 2_000,
-        root / ".git" / "info" / "exclude": "mine.py\n",
-        root / "app" / "mine.py": "",
-        outside / "util.py": "",
-        outside / "deep" / "more.go": "",
-    }
-    for path, text in files.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-    (root / "linked").symlink_to(outside)
-    (root / "app" / "loop").symlink_to(root)
-    (root / "app" / "dangling.py").symlink_to(root / "nowhere.py")
-
-    walk = localfs.walk_dir(root, recursive=True, path_matcher=RepoMatcher(root, 1_000))
-    seen = {path async for path, _ in walk.items()}
-    assert seen == {
-        "app/a.gen.py",
-        "app/keep.gen.py",
-        "app/local.py",
-        "linked/deep/more.go",
-        "linked/util.py",
-    }
-    assert set(RepoMatcher(root, 1_000).snapshot()) == seen
-
-
-async def test_a_change_behind_a_link_is_noticed(indexer, pool, repo, tmp_path):
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    (shared / "util.py").write_text("def old_name():\n    return 'something to find'\n")
-    (repo / "app" / "linked").symlink_to(shared)
-    await indexer.refresh(repo)
-    (shared / "util.py").write_text("def new_name():\n    return 'something to find'\n")
-    assert await lines(pool, await indexer.refresh(repo), "new_name") == (1, 2)
 
 
 async def test_editing_one_function_sends_only_that_function(indexer, pool, embedder, repo):
@@ -142,6 +94,37 @@ async def test_changed_ignore_rules(indexer, pool, repo):
     (repo / "app" / ".gitignore").unlink()
     status = await indexer.refresh(repo)
     assert await paths(pool, status) == ["README.md", "app/billing.py"]
+
+
+async def test_new_content_with_an_old_time(indexer, pool, repo):
+    """As when a release is unpacked whose files all have the same fixed time."""
+    file = repo / "app" / "db.py"
+    os.utime(file, (1_000_000_000, 1_000_000_000))
+    await indexer.refresh(repo)
+    file.write_text(file.read_text().replace("connect_database", "connect_to_server"))
+    os.utime(file, (1_000_000_000, 1_000_000_000))
+    assert await lines(pool, await indexer.refresh(repo), "connect_to_server") == (1, 2)
+
+
+async def test_unusual_text(indexer, pool, repo):
+    for name, data in {
+        "bom.py": b"\xef\xbb\xbfdef with_mark():\n    return 1\n",
+        "wide.py": "def wide():\n    return 'é'\n".encode("utf-16"),
+        "latin.py": "# caf\xe9\ndef latin():\n    return 1\n".encode("latin-1"),
+        "crlf.py": b"def windows():\r\n    return 1\r\n\r\nX = 1\r\n",
+        "empty.py": b"",
+        "video.ts": b"G\x40\x11\x00\x00binary",
+    }.items():
+        (repo / name).write_bytes(data)
+    status = await indexer.refresh(repo)
+    assert status.note == ""
+    assert await lines(pool, status, "with_mark") == (1, 2)
+    assert await lines(pool, status, "wide") == (1, 2)
+    assert await lines(pool, status, "latin") == (1, 3)
+    assert await lines(pool, status, "windows") == (1, 2)
+    assert "video.ts" not in await paths(pool, status)
+    query = f"""SELECT count(*) FROM "{status.schema}".chunks WHERE strpos(content, chr(13)) > 0"""
+    assert await pool.fetchval(query) == 0
 
 
 async def test_another_model_rebuilds_the_index(settings, pool, indexer, repo):
@@ -189,6 +172,19 @@ async def test_a_provider_outage_is_reported_and_retried(indexer, pool, embedder
     assert status.note == "" and await lines(pool, status, "brand_new")
 
 
+async def test_a_refused_text_only_costs_its_own_file(indexer, pool, embedder, repo, tmp_path):
+    """Texts of many files, even of other projects, share one batch."""
+    embedder.refuse = "unacceptable"
+    for number in range(40):
+        (repo / f"m{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
+    (repo / "bad.py").write_text("def unacceptable():\n    return 1\n")
+    other = tmp_path / "other"
+    shutil.copytree(repo, other, ignore=shutil.ignore_patterns("bad.py"))
+    status, healthy = await asyncio.gather(indexer.refresh(repo), indexer.refresh(other))
+    assert status.note == "1 files could not be updated: the fake provider refuses a text"
+    assert (status.files, healthy.files, healthy.note) == (43, 43, "")
+
+
 async def test_total_failure_is_an_error(indexer, embedder, repo):
     embedder.break_on = " "
     with pytest.raises(CocodeError, match="the fake provider is down"):
@@ -208,6 +204,40 @@ async def test_a_slow_first_index_returns_early_and_carries_on(indexer, embedder
     assert "Still indexing" in status.note and reports
     status = await indexer.refresh(repo)
     assert status.note == "" and status.chunks
+
+
+async def test_questions_during_a_first_index(settings, indexer, pool, embedder, repo):
+    for number in range(700):
+        (repo / f"m{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
+    embedder.delay = 0.3
+    searcher = Searcher(settings, pool, embedder)
+    found = 0
+    while (status := await indexer.refresh(repo, patience=0.05)).note:
+        assert "Still indexing" in status.note
+        if status.chunks:  # must not fail, however early it is
+            found += bool((await searcher.search(status, "task")).files)
+    assert found and status.files == 703
+
+
+async def test_many_projects_at_once(indexer, repo, tmp_path):
+    """More than there are connections in the pool."""
+    copies = [shutil.copytree(repo, tmp_path / f"copy{number}") for number in range(20)]
+    statuses = await asyncio.wait_for(asyncio.gather(*map(indexer.refresh, copies)), timeout=30)
+    assert {(status.files, status.note) for status in statuses} == {(3, "")}
+
+
+async def test_shutting_down_while_indexing(settings, pool, embedder, repo):
+    embedder.delay = 5
+    indexer = Indexer(settings, pool, embedder)
+    task = asyncio.create_task(indexer.refresh(repo))
+    await asyncio.sleep(0.5)
+    await asyncio.wait_for(indexer.close(), timeout=3)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    embedder.delay = 0
+    second = Indexer(settings, pool, embedder)
+    assert (await asyncio.wait_for(second.refresh(repo), timeout=10)).files == 3
+    await second.close()
 
 
 async def test_work_survives_a_client_that_gives_up(indexer, embedder, repo):
@@ -240,6 +270,46 @@ async def test_clear(indexer, pool, settings, repo):
     assert (await indexer.refresh(repo)).chunks == status.chunks
 
 
+async def test_revisions_are_never_used_twice(indexer, repo):
+    """Searches keep what they know about a revision, such as which file uses which."""
+    first = await indexer.refresh(repo)
+    await indexer.clear(repo)
+    assert (await indexer.refresh(repo)).revision > first.revision
+
+
+async def test_an_interrupted_update_is_counted_again(settings, pool, embedder, indexer, repo):
+    status = await indexer.refresh(repo)
+    # What a process leaves behind that dies after changing the index, before recording it
+    await pool.execute("UPDATE cocode.indexes SET revision = 0, files = 99, chunks = 99")
+    second = Indexer(settings, pool, embedder)
+    again = await second.refresh(repo)
+    assert (again.files, again.chunks) == (status.files, status.chunks) and again.revision
+    await second.close()
+
+
+async def test_sessions_do_not_keep_each_other_busy(
+    settings, pool, embedder, indexer, repo, monkeypatch
+):
+    first = await indexer.refresh(repo)
+    second = Indexer(settings, pool, embedder)
+    assert await second.refresh(repo) == first  # looks at all files once, and finds no change
+    for session in (indexer, second):
+        monkeypatch.setattr(session, "_update", None)
+        assert await session.refresh(repo) == first
+    await second.close()
+
+
+async def test_two_computers_with_one_database(settings, pool, embedder, indexer, repo):
+    """Both have a project at the same path, but not the same files."""
+    laptop = await indexer.refresh(repo)
+    (repo / "app" / "billing.py").unlink()
+    desktop = Indexer(replace(settings, home=settings.home / "desktop"), pool, embedder)
+    status = await desktop.refresh(repo)
+    assert await paths(pool, status) == ["README.md", "app/db.py"]
+    assert "app/billing.py" in await paths(pool, laptop)
+    await desktop.close()
+
+
 async def test_indexes_of_deleted_folders_are_removed(
     settings, pool, embedder, indexer, repo, tmp_path
 ):
@@ -267,8 +337,31 @@ async def test_indexes_of_deleted_folders_are_removed(
 async def test_unsuitable_paths(indexer, tmp_path):
     with pytest.raises(CocodeError, match="no directory"):
         await indexer.refresh(tmp_path / "missing")
-    with pytest.raises(CocodeError, match="not a repository"):
+    with pytest.raises(CocodeError, match="not a project"):
         await indexer.refresh("/")
+
+
+async def test_the_home_folder_is_never_indexed(indexer, tmp_path, monkeypatch):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "me").symlink_to(tmp_path / "real")
+    monkeypatch.setenv("HOME", str(tmp_path / "me"))
+    for path in ("~", tmp_path / "me", tmp_path / "real"):
+        with pytest.raises(CocodeError, match="not a project"):
+            await indexer.refresh(path)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="elsewhere these are two folders")
+async def test_one_index_however_the_path_is_spelled(indexer, repo):
+    first = await indexer.refresh(repo)
+    second = await indexer.refresh(repo.with_name("SHOP"))
+    assert second == first and second.root.name == "shop"
+
+
+async def test_the_reason_for_a_slow_index_is_named(indexer, embedder, repo):
+    embedder.delay = 1
+    embedder.trouble = "Google is overloaded"
+    status = await indexer.refresh(repo, patience=0.1)
+    assert "It is slow because Google is overloaded. Ask again in a minute." in status.note
 
 
 async def test_an_empty_folder_has_no_chunks(indexer, tmp_path):
@@ -287,6 +380,7 @@ async def start_worker(settings: Settings, repo: Path, delay: float):
         settings.home,
         repo,
         str(delay),
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -294,12 +388,19 @@ async def start_worker(settings: Settings, repo: Path, delay: float):
     return process
 
 
+async def ask_worker(worker) -> bytes:
+    worker.stdin.write(b"refresh\n")
+    return await worker.stdout.readline()
+
+
 async def test_three_sessions_at_once(settings, indexer, repo):
     workers = await asyncio.gather(*(start_worker(settings, repo, 0.2) for _ in range(3)))
-    results = await asyncio.gather(*(worker.communicate() for worker in workers))
+    results = await asyncio.gather(*map(ask_worker, workers))
     status = await indexer.refresh(repo)
-    expected = f"{status.files} {status.chunks} False\n".encode()
-    assert [out for out, _ in results] == [expected] * 3, results
+    assert results == [f"{status.files} {status.chunks} False\n".encode()] * 3
+    for worker in workers:
+        await worker.communicate()  # they end when their client is gone
+        assert worker.returncode == 0
 
 
 async def test_a_session_killed_halfway_leaves_a_usable_index(settings, indexer, pool, repo):
@@ -310,7 +411,9 @@ async def test_a_session_killed_halfway_leaves_a_usable_index(settings, indexer,
         (repo / f"module_{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
 
     worker = await start_worker(settings, repo, 0.3)
-    table = f'"{db.schema_name(repo.resolve())}".chunks'
+    worker.stdin.write(b"refresh\n")
+    computer = (settings.home / "id").read_text()
+    table = f'"{db.schema_name(repo.resolve(), computer)}".chunks'
     written = 0
     while not written:
         await asyncio.sleep(0.01)
@@ -324,3 +427,31 @@ async def test_a_session_killed_halfway_leaves_a_usable_index(settings, indexer,
     status = await indexer.refresh(repo)
     assert (status.files, status.chunks, status.note) == (403, whole + 400, "")
     assert await pool.fetchval(f"SELECT count(*) FROM {table}") == whole + 400
+
+
+async def test_a_killed_session_does_not_block_the_others(settings, tmp_path):
+    """On macOS, whoever has CocoIndex's records open waits forever if their writer is killed."""
+    project = tmp_path / "project"
+    project.mkdir()
+
+    def edit(version):
+        for number in range(400):
+            code = f"def task_{number}():\n    return {version}\n"
+            (project / f"m{number}.py").write_text(code)
+
+    edit(0)
+    survivor = await start_worker(settings, project, 0.001)
+    try:
+        assert await ask_worker(survivor) == b"400 400 False\n"
+        for attempt in range(1, 6):
+            edit(attempt)
+            victim = await start_worker(settings, project, 0.001)
+            victim.stdin.write(b"refresh\n")
+            await asyncio.sleep(0.08 * attempt)  # somewhere in the middle of its work
+            victim.kill()
+            await victim.wait()
+            answer = await asyncio.wait_for(ask_worker(survivor), timeout=15)
+            assert answer == b"400 400 False\n"
+    finally:
+        survivor.kill()
+        await survivor.wait()

@@ -15,6 +15,7 @@ import pytest
 
 from cocode_mcp import db
 from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.embeddings import LastingError
 from cocode_mcp.indexing import Indexer
 
 
@@ -78,18 +79,25 @@ class FakeEmbedder:
         self.identity = identity
         self.dimensions = dimensions
         self.failure = None
+        self.trouble = ""
         self.sent: list[str] = []
-        self.break_on = ""
+        self.break_on = ""  # text that brings the provider down
+        self.refuse = ""  # text that it does not accept
         self.offline = False  # for questions
         self.delay = 0.0
 
     def document(self, title: str, text: str) -> str:
         return f"{title}\n{text}"
 
+    def batches(self, texts):
+        return [list(texts[i : i + 100]) for i in range(0, len(texts), 100)]
+
     async def documents(self, texts):
         await asyncio.sleep(self.delay)
         if self.break_on and any(self.break_on in text for text in texts):
-            raise RuntimeError("the fake provider is down")
+            raise LastingError("the fake provider is down")
+        if self.refuse and any(self.refuse in text for text in texts):
+            raise CocodeError("the fake provider refuses a text")
         self.sent += texts
         return np.array([self._vector(text) for text in texts], dtype=np.float32)
 

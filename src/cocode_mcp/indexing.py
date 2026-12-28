@@ -1,37 +1,44 @@
-"""Keeps one index per repository up to date. The only module that runs CocoIndex.
+"""Keeps one index per project up to date. The only module that runs CocoIndex.
 
-CocoIndex compares the repository with what it saw last time and touches only what changed,
-including files that were deleted or renamed. Its records live in a folder under the cocode home
-directory; the index itself lives in one PostgreSQL schema per repository.
+CocoIndex compares the files with what it saw last time and touches only what changed, including
+files that were deleted or renamed. Its records live in a folder under the cocode home directory;
+the index itself lives in one PostgreSQL schema per project.
 """
 
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
 import json
 import logging
+import os
 import shutil
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import asyncpg
 import cocoindex as coco
 import numpy as np
-from cocoindex.connectors import localfs, postgres
+from cocoindex.connectors import postgres
 from cocoindex.resources.schema import VectorSchema
 from numpy.typing import NDArray
 
-from .chunking import CHUNKING_VERSION, chunk_file
+from .chunking import CHUNKING_VERSION, Chunk, chunk_file
 from .config import CocodeError, Settings
-from .db import schema_name
-from .embeddings import Embedder, VectorCache
-from .files import LANGUAGES, RepoMatcher, categorize_file, get_language_from_file
+from .db import open_connection, schema_name
+from .embeddings import Embedder, LastingError, VectorCache
+from .files import LANGUAGES, Stamp, categorize_file, get_language_from_file, list_files
 from .parsing import extract_imports_ast
+
+if sys.platform != "win32":
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +47,14 @@ INDEX_VERSION = 1  # raise when the tables below change
 Report = Callable[[int, str], Awaitable[None]]
 
 ROOT = coco.ContextKey[Path]("cocode/root")
+FILES = coco.ContextKey[dict[str, Stamp]]("cocode/files")
 POSTGRES = coco.ContextKey[asyncpg.Pool]("cocode/postgres")
 EMBEDDER = coco.ContextKey[Embedder]("cocode/embedder")
 VECTORS = coco.ContextKey[VectorCache]("cocode/vectors")
 FAILURES = coco.ContextKey[list[BaseException]]("cocode/failures")
+
+# Reading and parsing would hold up other questions for seconds if a file is large
+_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cocode-reader")
 
 
 # --- What CocoIndex runs ----------------------------------------------------------------------
@@ -90,29 +101,48 @@ CREATE INDEX IF NOT EXISTS chunks_path ON "{schema}".chunks (path);
 
 @coco.fn.as_async(batching=True, max_batch_size=300, max_in_flight=4)
 async def _embed(texts: list[str], vectors: VectorCache) -> list[NDArray[np.float32]]:
-    return await vectors.documents(texts)
+    try:
+        return await vectors.documents(texts)
+    except LastingError:
+        raise
+    except CocodeError as error:
+        # The texts come from many files. Halve the batch until only the culprit's file fails
+        raise coco.RetryWithSmallerBatch() from error
+
+
+def _read(root: Path, path: str, max_chars: int) -> tuple[list[Chunk], list[str]] | None:
+    """The pieces and imports of a file, or None if there is nothing to read."""
+    try:
+        data = (root / path).read_bytes()
+    except OSError:  # deleted a moment ago, or not ours to read
+        return None
+    wide = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    text = data.decode("utf-16" if wide else "utf-8-sig", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\0" in text:  # binary data behind a source extension, such as .ts video
+        return None
+    language = get_language_from_file(path)
+    imports = extract_imports_ast(text, language) if language else []
+    return chunk_file(path, text, max_chars), imports
 
 
 @coco.fn(memo=True)
 async def _index_file(
-    file: localfs.File,
+    file: tuple[str, Stamp],  # CocoIndex runs this again when either of them changes
     chunks: postgres.TableTarget[ChunkRow],
     files: postgres.TableTarget[FileRow],
     max_chars: int,
 ) -> None:
-    path = file.file_path.path.as_posix()
-    text = await file.read_text()
-    if "\0" in text:  # binary data behind a source extension, such as .ts video
+    path = file[0]
+    embedder, vectors, root = (coco.use_context(key) for key in (EMBEDDER, VECTORS, ROOT))
+    found = await asyncio.get_running_loop().run_in_executor(_reader, _read, root, path, max_chars)
+    if found is None:
         return
-    language = LANGUAGES[file.file_path.path.suffix.lower()]
+    pieces, imports = found
+    language = LANGUAGES[Path(path).suffix.lower()]
     category = categorize_file(path)
-    parsed = get_language_from_file(path)
-    files.declare_row(
-        row=FileRow(path, language, category, extract_imports_ast(text, parsed) if parsed else [])
-    )
+    files.declare_row(row=FileRow(path, language, category, imports))
 
-    pieces = chunk_file(path, text, max_chars)
-    embedder, vectors = coco.use_context(EMBEDDER), coco.use_context(VECTORS)
     titles = [f"{path} > {piece.symbol}" if piece.symbol else path for piece in pieces]
     embedded = await asyncio.gather(
         *(
@@ -146,9 +176,7 @@ async def _index_file(
 
 
 @coco.fn
-async def _index_repository(
-    schema: str, dimensions: int, max_chars: int, max_file_bytes: int
-) -> None:
+async def _index_project(schema: str, dimensions: int, max_chars: int) -> None:
     vector = VectorSchema(dtype=np.dtype(np.float16), size=dimensions)  # stored as halfvec
     chunks = await postgres.mount_table_target(
         POSTGRES,
@@ -158,23 +186,33 @@ async def _index_repository(
         ),
         pg_schema_name=schema,
     )
-    chunks.declare_sql_command_attachment(
-        name="setup", setup_sql=_TABLE_SETUP.format(schema=schema)
-    )
     files = await postgres.mount_table_target(
         POSTGRES,
         "files",
         await postgres.TableSchema.from_class(FileRow, primary_key=["path"]),
         pg_schema_name=schema,
     )
-    failures = coco.use_context(FAILURES)
-    walker = localfs.walk_dir(
-        ROOT,
-        recursive=True,
-        path_matcher=RepoMatcher(coco.use_context(ROOT), max_file_bytes),
+    # Not as an attachment of the table: CocoIndex would run it last, and until then nothing could
+    # be searched
+    pool = coco.use_context(POSTGRES)
+    ready = await pool.fetchval(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = $1 AND table_name = 'chunks' AND column_name = 'search'",
+        schema,
     )
+    if not ready:
+        await pool.execute(_TABLE_SETUP.format(schema=schema))
+
+    failures = coco.use_context(FAILURES)
+    listed = coco.use_context(FILES)
     async with coco.exception_handler(lambda error, _context: failures.append(error)):
-        await coco.mount_each(_index_file, walker.items(), chunks, files, max_chars)
+        await coco.mount_each(
+            _index_file,
+            [(path, (path, stamp)) for path, stamp in listed.items()],
+            chunks,
+            files,
+            max_chars,
+        )
 
 
 # --- Keeping it fresh -------------------------------------------------------------------------
@@ -193,24 +231,14 @@ class IndexStatus:
 
 
 @dataclass
-class _Repo:
+class _Project:
     root: Path
     schema: str
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    environment: coco.Environment | None = None
-    app: coco.App | None = None
-    state_id: str = ""
-    failures: list[BaseException] = field(default_factory=list)
     started_at: float = 0.0
     status: IndexStatus | None = None
-    snapshot: dict[str, tuple[int, int, int]] = field(default_factory=dict)  # what status is for
+    files: dict[str, Stamp] = field(default_factory=dict)  # what the status was recorded for
     done: int = 0  # files handled by the update that is running now
-
-    def close(self) -> None:
-        if self.environment:
-            self.environment.close()
-        self.environment = self.app = None
-        self.state_id = ""
 
 
 class Indexer:
@@ -221,8 +249,10 @@ class Indexer:
         self._pool = pool
         self._embedder = embedder
         self._vectors = VectorCache(pool, embedder)
-        self._writer: asyncpg.Pool | None = None  # CocoIndex sends vectors as text, so no codec
-        self._repos: dict[Path, _Repo] = {}
+        self._writer: asyncpg.Pool | None = None
+        self._writer_lock = asyncio.Lock()
+        self._computer = _computer_id(settings.home)
+        self._projects: dict[Path, _Project] = {}
         self._tasks: set[asyncio.Task[IndexStatus]] = set()
         self._fingerprint = "|".join(
             (f"{INDEX_VERSION}.{CHUNKING_VERSION}", embedder.identity, str(settings.chunk_chars))
@@ -233,11 +263,11 @@ class Indexer:
     ) -> IndexStatus:
         """Bring the index up to date with the files as they are now.
 
-        Waits up to `patience` seconds. A first index of a large repository can take longer; it
+        Waits up to `patience` seconds. A first index of a large project can take longer; it
         then carries on in the background, and the status describes what is searchable so far.
         """
-        repo = self._repo(path)
-        task = asyncio.create_task(self._refresh(repo, time.monotonic()))
+        project = self._project(path)
+        task = asyncio.create_task(self._refresh(project, time.monotonic()))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         # The task is never cancelled from here: if the client gives up, the work is still kept
@@ -246,18 +276,23 @@ class Indexer:
             await asyncio.wait({task}, timeout=min(1.0, max(0.0, deadline - time.monotonic())))
             if not task.done():
                 if report:
-                    await report(repo.done, f"Indexing {repo.root.name}: {repo.done} files done")
+                    message = f"Indexing {project.root.name}: {project.done} files done"
+                    await report(project.done, message)
                 if time.monotonic() >= deadline:
-                    return await self._partial(repo)
+                    return await self._partial(project)
         return task.result()
 
     async def clear(self, path: str | Path) -> bool:
         """Remove an index. Returns whether there was one."""
-        repo = self._repo(path)
-        async with repo.lock, self._exclusive(repo, wait=True):
-            existed = await self._drop(repo)
-            repo.status = None
-        return existed
+        project = self._project(path)
+        busy = CocodeError("This index is being updated. Try again when that is finished.")
+        if project.lock.locked():
+            raise busy
+        async with project.lock, self._exclusive(project, wait=False) as mine:
+            if not mine:
+                raise busy
+            project.status = None
+            return await self._drop(project)
 
     async def forget_deleted_projects(self) -> None:
         """Remove the indexes of folders that are gone, such as finished worktrees.
@@ -269,196 +304,236 @@ class Indexer:
             "WHERE updated_at < now() - interval '1 day'"
         )
         for row in rows:
-            repo = _Repo(Path(row["path"]), row["schema_name"])
-            if self._folder(repo).exists() and not repo.root.exists():
-                async with self._exclusive(repo, wait=False) as mine:
+            project = _Project(Path(row["path"]), row["schema_name"])
+            if self._is_gone(project):
+                async with self._exclusive(project, wait=False) as mine:
                     if mine:
-                        await self._drop(repo)
+                        await self._drop(project)
+
+    def _is_gone(self, project: _Project) -> bool:
+        return os.path.exists(self._folder(project)) and not os.path.lexists(project.root)
 
     async def close(self) -> None:
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        for repo in self._repos.values():
-            repo.close()
         if self._writer:
             await self._writer.close()
 
-    def _repo(self, path: str | Path) -> _Repo:
+    def _project(self, path: str | Path) -> _Project:
         root = Path(path).expanduser().resolve()
-        if not root.is_dir():
-            raise CocodeError(f"There is no directory at {root}.")
-        if root in (Path.home(), Path(root.anchor)):
-            raise CocodeError(
-                f"{root} is not a repository. Pass the path of the project to search."
-            )
-        return self._repos.setdefault(root, _Repo(root, schema_name(root)))
+        if not os.path.isdir(root):
+            raise CocodeError(f"There is no directory at {root}, or it cannot be read.")
+        root = _as_spelled_on_disk(root)
+        home = Path.home().resolve()
+        if root == Path(root.anchor) or (home.is_dir() and root.samefile(home)):
+            raise CocodeError(f"{root} is not a project. Pass the folder of the project to search.")
+        schema = schema_name(root, self._computer)
+        return self._projects.setdefault(root, _Project(root, schema))
 
-    async def _refresh(self, repo: _Repo, asked_at: float) -> IndexStatus:
-        async with repo.lock:
-            if repo.status and repo.started_at >= asked_at:
-                return repo.status  # an update that began after this request has already finished
+    async def _list(self, project: _Project) -> dict[str, Stamp]:
+        return await asyncio.to_thread(list_files, project.root, self._settings.max_file_bytes)
+
+    async def _refresh(self, project: _Project, asked_at: float) -> IndexStatus:
+        async with project.lock:
+            if project.status and project.started_at >= asked_at:
+                return project.status  # an update that began after this request already finished
             started_at = time.monotonic()
-            stored = await self._stored(repo)
-            matcher = RepoMatcher(repo.root, self._settings.max_file_bytes)
-            snapshot = await asyncio.to_thread(matcher.snapshot)
-            if stored and stored == repo.status and snapshot == repo.snapshot:
-                repo.started_at = started_at
+            stored = await self._stored(project)
+            files = await self._list(project)
+            if stored and stored == project.status and files == project.files:
+                project.started_at = started_at
                 return stored  # CocoIndex would find nothing to do, but takes longer to say so
             usable = stored if stored and stored.chunks else None
-            async with self._exclusive(repo, wait=usable is None) as mine:
+            async with self._exclusive(project, wait=usable is None) as mine:
                 if usable and not mine:
                     return replace(
                         usable,
                         note="Another session is updating this index, so the latest edits may be "
                         "missing.",
                     )
-                await self._open(repo)
-                changed = await self._update(repo)
-                repo.status = await self._record(repo, changed)
-                repo.snapshot = snapshot
-                repo.started_at = started_at
-            return repo.status
+                files = await self._list(project)  # waiting for the lock can take a while
+                await self._prepare(project)
+                project.status = await self._update(project, files)
+                project.files = files
+                project.started_at = started_at
+            return project.status
 
     @contextlib.asynccontextmanager
-    async def _exclusive(self, repo: _Repo, *, wait: bool) -> AsyncIterator[bool]:
+    async def _exclusive(self, project: _Project, *, wait: bool) -> AsyncIterator[bool]:
         """Hold the right to change an index, across all processes on this database."""
-        key = int.from_bytes(hashlib.sha256(repo.schema.encode()).digest()[:8], "big", signed=True)
-        async with self._pool.acquire() as connection:
+        digest = hashlib.sha256(project.schema.encode()).digest()
+        key = int.from_bytes(digest[:8], "big", signed=True)
+        # Not from the pool: if enough updates held one of its connections each, none would be
+        # left for the work itself. The lock ends with the connection, even if this process dies
+        connection = await open_connection(self._settings.database_url)
+        try:
             held = await connection.fetchval("SELECT pg_try_advisory_lock($1)", key)
             if wait and not held:
                 await connection.execute("SELECT pg_advisory_lock($1)", key)
                 held = True
-            try:
-                yield held
-            finally:
-                if held:
-                    await connection.execute("SELECT pg_advisory_unlock($1)", key)
+            yield held
+        finally:
+            await connection.close()
 
-    async def _open(self, repo: _Repo) -> None:
-        """Connect to CocoIndex's records, starting over if they do not match the database."""
-        folder = self._folder(repo)
+    async def _prepare(self, project: _Project) -> None:
+        """Start over if CocoIndex's records do not match the database."""
+        folder = self._folder(project)
         id_file = folder / "id"
         row = await self._pool.fetchrow(
-            "SELECT fingerprint, state_id FROM cocode.indexes WHERE schema_name = $1", repo.schema
+            "SELECT fingerprint, state_id FROM cocode.indexes WHERE schema_name = $1",
+            project.schema,
         )
         on_disk = id_file.read_text() if id_file.exists() else ""
-        if not row or row["fingerprint"] != self._fingerprint or row["state_id"] != on_disk:
-            await self._drop(repo)
-            on_disk = uuid.uuid4().hex
-            folder.mkdir(parents=True)
-            id_file.write_text(on_disk)
-            await self._pool.execute(
-                "INSERT INTO cocode.indexes (schema_name, path, fingerprint, state_id) "
-                "VALUES ($1, $2, $3, $4)",
-                repo.schema,
-                str(repo.root),
-                self._fingerprint,
-                on_disk,
-            )
-        if repo.app and repo.state_id == on_disk:
+        if row and row["fingerprint"] == self._fingerprint and row["state_id"] == on_disk:
             return
-        repo.close()  # another session rebuilt the index since we last looked
-        if self._writer is None:
-            self._writer = await asyncpg.create_pool(
-                self._settings.database_url, min_size=0, max_size=6
-            )
+        await self._drop(project)
+        folder.mkdir(parents=True)
+        on_disk = uuid.uuid4().hex
+        id_file.write_text(on_disk)
+        await self._pool.execute(
+            "INSERT INTO cocode.indexes (schema_name, path, fingerprint, state_id) "
+            "VALUES ($1, $2, $3, $4)",
+            project.schema,
+            str(project.root),
+            self._fingerprint,
+            on_disk,
+        )
+
+    async def _update(self, project: _Project, files: dict[str, Stamp]) -> IndexStatus:
+        """Run CocoIndex once and record the result."""
+        async with self._writer_lock:  # other projects may be starting at the same time
+            if self._writer is None:  # a pool for CocoIndex, which sends vectors as text
+                self._writer = await asyncpg.create_pool(
+                    self._settings.database_url, min_size=0, max_size=6, connect=open_connection
+                )
+        before = await self._stored(project)
+        changed = False
+        # If this process dies now, revision 0 tells the next one that the numbers are out of date
+        await self._pool.execute(
+            "UPDATE cocode.indexes SET revision = 0 WHERE schema_name = $1", project.schema
+        )
+        project.done = 0
+        self._embedder.failure = None
+        failures: list[BaseException] = []
         context = coco.ContextProvider()
-        context.provide(ROOT, repo.root)
+        context.provide(ROOT, project.root)
+        context.provide(FILES, files)
         context.provide(POSTGRES, self._writer)
         context.provide(EMBEDDER, self._embedder)
         context.provide(VECTORS, self._vectors)
-        context.provide(FAILURES, repo.failures)
-        repo.environment = coco.Environment(
-            coco.Settings.from_env(db_path=folder / "cocoindex"), context_provider=context
+        context.provide(FAILURES, failures)
+        environment = coco.Environment(
+            coco.Settings.from_env(db_path=self._folder(project) / "cocoindex"),
+            context_provider=context,
         )
-        repo.app = coco.App(
-            coco.AppConfig(name="cocode", environment=repo.environment),
-            _index_repository,
-            repo.schema,
-            self._embedder.dimensions,
-            self._settings.chunk_chars,
-            self._settings.max_file_bytes,
-        )
-        repo.state_id = on_disk
-
-    async def _update(self, repo: _Repo) -> bool:
-        """Run CocoIndex once. Returns whether any file was added, changed or removed."""
-        assert repo.app
-        repo.failures.clear()
-        repo.done = 0
-        self._embedder.failure = None
-        changed = False
-        async for snapshot in repo.app.update().watch():  # raises if the update fails
-            stats = snapshot.stats.by_component.get(_index_file.__name__)
-            if stats:
-                repo.done = stats.num_unchanged + stats.num_adds + stats.num_reprocesses
-                changed = bool(stats.num_adds or stats.num_reprocesses or stats.num_deletes)
-        return changed
-
-    async def _record(self, repo: _Repo, changed: bool) -> IndexStatus:
-        status = None if changed else await self._stored(repo)
-        if status is None or not status.revision:
-            await self._pool.execute(
-                f"""
-                UPDATE cocode.indexes SET
-                    revision = revision + 1,
-                    files = (SELECT count(*) FROM "{repo.schema}".files),
-                    chunks = (SELECT count(*) FROM "{repo.schema}".chunks),
-                    updated_at = now()
-                WHERE schema_name = $1
-                """,
-                repo.schema,
+        try:
+            app = coco.App(
+                coco.AppConfig(name="cocode", environment=environment),
+                _index_project,
+                project.schema,
+                self._embedder.dimensions,
+                self._settings.chunk_chars,
             )
-            status = await self._stored(repo)
-            assert status
-        if repo.failures:
-            first = repo.failures[0]
-            logger.warning("%d files failed in %s", len(repo.failures), repo.root, exc_info=first)
-            if not status.chunks:
-                raise (
-                    first
-                    if isinstance(first, CocodeError)
-                    else CocodeError(f"Indexing failed: {first}")
-                )
-            count = len(repo.failures)
-            return replace(status, note=f"{count} files could not be updated: {first}")
-        return status
+            async for snapshot in app.update().watch():  # raises if the update fails
+                if stats := snapshot.stats.by_component.get(_index_file.__name__):
+                    project.done = stats.num_unchanged + stats.num_adds + stats.num_reprocesses
+                    changed = bool(stats.num_adds or stats.num_reprocesses or stats.num_deletes)
+        finally:
+            # Its records must never be open without the lock. If a process is killed while
+            # another one has them open, macOS leaves them locked for good
+            environment.close()
+        # A new number makes other sessions check the files again, so it has to mean something
+        same = before.revision if before and not changed else 0
+        await self._pool.execute(
+            f"""
+            UPDATE cocode.indexes SET
+                revision = CASE WHEN $2 > 0 THEN $2 ELSE nextval('cocode.revisions') END,
+                files = (SELECT count(*) FROM "{project.schema}".files),
+                chunks = (SELECT count(*) FROM "{project.schema}".chunks),
+                updated_at = now()
+            WHERE schema_name = $1
+            """,
+            project.schema,
+            same,
+        )
+        status = await self._stored(project)
+        assert status
+        if not failures:
+            return status
+        first = failures[0]
+        logger.warning("%d files failed in %s", len(failures), project.root, exc_info=first)
+        if not status.chunks:
+            raise (
+                first
+                if isinstance(first, CocodeError)
+                else CocodeError(f"Indexing failed: {first}")
+            )
+        return replace(status, note=f"{len(failures)} files could not be updated: {first}")
 
-    async def _stored(self, repo: _Repo) -> IndexStatus | None:
+    async def _stored(self, project: _Project) -> IndexStatus | None:
         """The last recorded state, if it was built with the current model and format."""
         row = await self._pool.fetchrow(
             "SELECT revision, files, chunks FROM cocode.indexes "
             "WHERE schema_name = $1 AND fingerprint = $2",
-            repo.schema,
+            project.schema,
             self._fingerprint,
         )
-        return IndexStatus(repo.schema, repo.root, *row) if row else None
+        return IndexStatus(project.schema, project.root, *row) if row else None
 
-    async def _partial(self, repo: _Repo) -> IndexStatus:
+    async def _partial(self, project: _Project) -> IndexStatus:
         """What can be searched while a long update is still running."""
-        stored = await self._stored(repo)
-        note = (
-            f"Still indexing ({repo.done} files done), so results are incomplete. "
-            "Ask again in a minute."
+        note = f"Still indexing ({project.done} files done), so results are incomplete. "
+        if self._embedder.trouble:
+            note += f"It is slow because {self._embedder.trouble}. "
+        note += "Ask again in a minute."
+        ready = await self._pool.fetchval(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = $1 AND table_name = 'chunks' AND column_name = 'search'",
+            project.schema,
         )
-        if stored and stored.chunks:
-            return replace(stored, note=note)
-        ready = await self._pool.fetchval("SELECT to_regclass($1)", f'"{repo.schema}".chunks')
         row = ready and await self._pool.fetchrow(
-            f'SELECT count(DISTINCT path), count(*) FROM "{repo.schema}".chunks'
+            f'SELECT count(DISTINCT path), count(*) FROM "{project.schema}".chunks'
         )
         files, chunks = row or (0, 0)
-        return IndexStatus(repo.schema, repo.root, 0, files, chunks, note)
+        return IndexStatus(project.schema, project.root, 0, files, chunks, note)
 
-    async def _drop(self, repo: _Repo) -> bool:
-        repo.close()
-        await self._pool.execute(f'DROP SCHEMA IF EXISTS "{repo.schema}" CASCADE')
+    async def _drop(self, project: _Project) -> bool:
+        await self._pool.execute(f'DROP SCHEMA IF EXISTS "{project.schema}" CASCADE')
         removed = await self._pool.fetchval(
-            "DELETE FROM cocode.indexes WHERE schema_name = $1 RETURNING true", repo.schema
+            "DELETE FROM cocode.indexes WHERE schema_name = $1 RETURNING true", project.schema
         )
-        shutil.rmtree(self._folder(repo), ignore_errors=True)
+        shutil.rmtree(self._folder(project), ignore_errors=True)
         return bool(removed)
 
-    def _folder(self, repo: _Repo) -> Path:
-        return self._settings.home / "state" / repo.schema
+    def _folder(self, project: _Project) -> Path:
+        return self._settings.home / "state" / project.schema
+
+
+def _as_spelled_on_disk(folder: Path) -> Path:
+    """On macOS, 'dev' and 'Dev' are usually the same folder. It should have one index."""
+    if sys.platform != "darwin":
+        return folder
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        name = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024))
+    finally:
+        os.close(descriptor)
+    return Path(os.fsdecode(name.rstrip(b"\0")))
+
+
+def _computer_id(home: Path) -> str:
+    """Tells apart the computers that share a database. Kept beside CocoIndex's records."""
+    file = home / "id"
+    if not file.exists():
+        home.mkdir(parents=True, exist_ok=True)
+        draft = home / f"id-{uuid.uuid4().hex}"
+        draft.write_text(uuid.uuid4().hex)
+        try:
+            os.link(draft, file)
+        except FileExistsError:  # another session was faster
+            pass
+        except OSError:  # a file system without hard links
+            os.replace(draft, file)
+        draft.unlink(missing_ok=True)
+    return file.read_text()

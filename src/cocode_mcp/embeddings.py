@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import os
 import random
 import re
 from collections import OrderedDict
@@ -17,7 +17,7 @@ import httpx2
 import numpy as np
 from numpy.typing import NDArray
 
-from .config import CocodeError, Settings
+from .config import CocodeError, Settings, api_key
 
 Vector = NDArray[np.float32]
 
@@ -26,6 +26,7 @@ Vector = NDArray[np.float32]
 _PATIENCE_INDEXING = (6, 60, 60)
 _PATIENCE_QUESTION = (2, 10, 2)
 _ATTEMPTS_OFFLINE = 3
+_REFUSALS = 5  # single texts refused in a row before the settings are to blame, not the texts
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 _MAX_CONCURRENT = 4
 
@@ -138,7 +139,7 @@ PROVIDERS = {
 }
 
 
-class _Lasting(CocodeError):
+class LastingError(CocodeError):
     """An error that would repeat for every request, such as a rejected key."""
 
 
@@ -164,11 +165,14 @@ class Embedder:
         self._headers = {
             provider.header: f"Bearer {key}" if provider.header == "Authorization" else key
         }
+        self._key = key
         self._client = client or httpx2.AsyncClient()
-        self._slots = asyncio.Semaphore(_MAX_CONCURRENT)
+        self._slots = asyncio.Semaphore(_MAX_CONCURRENT)  # for indexing. Questions do not queue
         self._queries: OrderedDict[str, Vector] = OrderedDict()
         # Set while indexing by the first lasting error, so that the remaining files fail at once
         self.failure: CocodeError | None = None
+        self.trouble = ""  # why a request is being repeated right now
+        self._refused = 0
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Embedder:
@@ -178,7 +182,7 @@ class Embedder:
                 f"EMBEDDING_PROVIDER is {settings.embedding_provider!r}, which is not supported. "
                 f"Use one of: {', '.join(PROVIDERS)}."
             )
-        key = next((value for name in provider.key_names if (value := os.environ.get(name))), "")
+        key = api_key(*provider.key_names)
         if not key:
             raise CocodeError(
                 f"No API key for {provider.label}. Set {' or '.join(provider.key_names)} in the "
@@ -191,27 +195,8 @@ class Embedder:
         """The exact text sent for a piece of code."""
         return self._provider.document.format(title=title, text=text)
 
-    async def documents(self, texts: Sequence[str]) -> Vector:
-        """Embed texts made by document(). Returns one row per text, in order."""
-        batches = list(self._batches(texts))
-        rows = await asyncio.gather(*(self._send(batch, query=False) for batch in batches))
-        return np.concatenate(rows) if rows else np.empty((0, self.dimensions), np.float32)
-
-    async def query(self, text: str) -> Vector:
-        """Embed a question. Recent questions are remembered."""
-        if text in self._queries:
-            self._queries.move_to_end(text)
-            return self._queries[text]
-        (vector,) = await self._send([self._provider.query.format(text=text)], query=True)
-        self._queries[text] = vector
-        if len(self._queries) > 256:
-            self._queries.popitem(last=False)
-        return vector
-
-    async def close(self) -> None:
-        await self._client.aclose()
-
-    def _batches(self, texts: Sequence[str]) -> Iterator[list[str]]:
+    def batches(self, texts: Sequence[str]) -> Iterator[list[str]]:
+        """Split texts into groups that fit into one request each."""
         batch: list[str] = []
         size = 0
         for text in texts:
@@ -224,32 +209,50 @@ class Embedder:
         if batch:
             yield batch
 
-    async def _send(self, texts: list[str], *, query: bool) -> Vector:
-        if self.failure and not query:
+    async def documents(self, batch: Sequence[str]) -> Vector:
+        """Embed one batch of texts made by document(). Returns one row per text, in order.
+
+        A plain CocodeError means that one of the texts may be the problem.
+        """
+        if self.failure:
             raise self.failure
         try:
-            return await self._request(texts, query)
-        except _Lasting as error:
-            if not query:
-                self.failure = error
+            vectors = await self._request(list(batch), query=False)
+        except LastingError as error:
+            self.failure = error
             raise
+        except CocodeError as error:
+            self._refused += len(batch) == 1
+            if self._refused >= _REFUSALS:
+                self.failure = LastingError(str(error))
+                raise self.failure from error
+            raise
+        self._refused = 0
+        return vectors
 
-    async def _request(self, texts: list[str], query: bool) -> Vector:
+    async def query(self, text: str) -> Vector:
+        """Embed a question. Recent questions are remembered."""
+        if text in self._queries:
+            self._queries.move_to_end(text)
+            return self._queries[text]
+        (vector,) = await self._request([self._provider.query.format(text=text)], query=True)
+        self._queries[text] = vector
+        if len(self._queries) > 256:
+            self._queries.popitem(last=False)
+        return vector
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def _request(self, texts: list[str], *, query: bool) -> Vector:
         body = self._provider.body(self._model, self.dimensions, texts, query)
-        async with self._slots:
+        async with contextlib.nullcontext() if query else self._slots:
             reply = await self._post(body, _PATIENCE_QUESTION if query else _PATIENCE_INDEXING)
-        if reply.status_code in {400, 413} and len(texts) > 1 and not _is_key_error(reply):
-            # One bad text or a batch over the token limit: halve it to find or avoid the problem
-            middle = len(texts) // 2
-            halves = [
-                await self._send(half, query=query) for half in (texts[:middle], texts[middle:])
-            ]
-            return np.concatenate(halves)
         if reply.status_code != 200:
             raise self._error(reply)
         vectors = np.asarray(self._provider.vectors(reply.json()), dtype=np.float32)
         if vectors.shape != (len(texts), self.dimensions):
-            raise CocodeError(
+            raise LastingError(
                 f"{self._provider.label} returned vectors of shape {vectors.shape} for "
                 f"{len(texts)} texts of {self.dimensions} dimensions. Check EMBEDDING_MODEL and "
                 "EMBEDDING_DIMENSIONS."
@@ -265,17 +268,20 @@ class Embedder:
                     url, headers=self._headers, json=body, timeout=timeout
                 )
             except httpx2.TransportError as error:
-                if attempt == min(attempts, _ATTEMPTS_OFFLINE):
-                    raise _Lasting(
+                if attempt >= min(attempts, _ATTEMPTS_OFFLINE):
+                    raise LastingError(
                         f"Could not reach {self._provider.label} ({type(error).__name__}). "
                         "Check the network connection."
                     ) from error
                 wait = 0.0
+                self.trouble = f"{self._provider.label} cannot be reached"
             else:
+                self.trouble = ""
                 final = attempt == attempts or _is_out_of_credit(reply)
                 if final or reply.status_code not in _RETRY_STATUS:
                     return reply
                 wait = _requested_wait(reply)
+                self.trouble = f"{self._provider.label} is overloaded or limits our requests"
             pause = min(longest_wait, wait or 2 ** (attempt - 1))
             await asyncio.sleep(pause + random.random() / 2)
         raise AssertionError("unreachable")
@@ -283,22 +289,25 @@ class Embedder:
     def _error(self, reply: httpx2.Response) -> CocodeError:
         label = self._provider.label
         names = " or ".join(self._provider.key_names)
-        message = re.sub(r"\s+", " ", reply.text)[:300]
+        text = reply.text.replace(self._key, "...")
+        stated = re.search(r'"message":\s*"((?:[^"\\]|\\.)+)"', text)
+        message = re.sub(r"\s+", " ", stated[1] if stated else text)[:300]
         if _is_key_error(reply):
-            return _Lasting(f"{label} rejected the API key. Check {names}.")
+            return LastingError(f"{label} rejected the API key. Check {names}. {message}")
         if _is_out_of_credit(reply):
-            return _Lasting(
+            return LastingError(
                 f"The {label} account behind {names} has no credit left. Add credit, or choose "
                 "another EMBEDDING_PROVIDER."
             )
         if reply.status_code == 429:
-            return _Lasting(
+            return LastingError(
                 f"{label}'s rate limit or quota was reached. Files indexed so far are kept, so "
                 f"asking again later continues from there. {message}"
             )
         if reply.status_code == 404:
-            return _Lasting(f"{label} has no model called {self._model!r}.")
-        return CocodeError(f"{label} returned an error ({reply.status_code}): {message}")
+            return LastingError(f"{label} has no model called {self._model!r}.")
+        kind = LastingError if reply.status_code in _RETRY_STATUS else CocodeError
+        return kind(f"{label} returned an error ({reply.status_code}): {message}")
 
 
 def _is_key_error(reply: httpx2.Response) -> bool:
@@ -339,23 +348,39 @@ class VectorCache:
     async def documents(self, texts: Sequence[str]) -> list[Vector]:
         wanted = {self._key(text): text for text in texts}
         rows = await self._pool.fetch(
-            """
-            UPDATE cocode.embedding_cache SET used_on = current_date
-            WHERE key = ANY($1::bytea[]) RETURNING key, embedding
-            """,
+            "SELECT key, embedding FROM cocode.embedding_cache WHERE key = ANY($1::bytea[])",
             list(wanted),
         )
         found = {bytes(row["key"]): row["embedding"].to_numpy().astype(np.float32) for row in rows}
-        missing = [key for key in wanted if key not in found]
-        if missing:
-            vectors = await self._embedder.documents([wanted[key] for key in missing])
-            fresh = list(zip(missing, vectors, strict=True))
+        # Remember what is still in use. Rows that another session is marking are skipped
+        await self._pool.execute(
+            """
+            UPDATE cocode.embedding_cache SET used_on = current_date WHERE key IN (
+                SELECT key FROM cocode.embedding_cache
+                WHERE key = ANY($1::bytea[]) AND used_on < current_date
+                FOR UPDATE SKIP LOCKED
+            )
+            """,
+            list(found),
+        )
+        missing = {text: key for key, text in wanted.items() if key not in found}
+
+        async def fetch(batch: list[str]) -> None:
+            vectors = await self._embedder.documents(batch)
+            fresh = {missing[text]: vector for text, vector in zip(batch, vectors, strict=True)}
+            found.update(fresh)
+            # In sorted order, so that sessions adding the same texts cannot wait for each other
             await self._pool.executemany(
                 """
                 INSERT INTO cocode.embedding_cache (key, embedding) VALUES ($1, $2)
                 ON CONFLICT (key) DO NOTHING
                 """,
-                fresh,
+                sorted(fresh.items(), key=lambda item: item[0]),
             )
-            found.update(fresh)
+
+        # Let every request finish and keep its vectors, even if another one fails
+        batches = self._embedder.batches(list(missing))
+        results = await asyncio.gather(*map(fetch, batches), return_exceptions=True)
+        if error := next((r for r in results if isinstance(r, BaseException)), None):
+            raise error
         return [found[self._key(text)] for text in texts]

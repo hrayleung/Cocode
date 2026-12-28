@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
@@ -65,11 +66,18 @@ class Engine:
             embedder = self._embedder or Embedder.from_settings(self.settings)
             self._reranker = Reranker.from_settings(self.settings)
             pool = await db.connect(self.settings.database_url)
-            await db.forget_unused_vectors(pool)
-            self.indexer = Indexer(self.settings, pool, embedder)
-            await self.indexer.forget_deleted_projects()
+            try:
+                self.indexer = Indexer(self.settings, pool, embedder)
+            except BaseException:
+                pool.terminate()
+                raise
             self.searcher = Searcher(self.settings, pool, embedder, self._reranker)
             self._embedder, self._pool = embedder, pool
+            try:
+                await db.forget_unused_vectors(pool)
+                await self.indexer.forget_deleted_projects()
+            except Exception:  # tidying up is no reason to refuse to work
+                logger.exception("Could not remove old data")
 
     async def close(self) -> None:
         if self._pool:
@@ -138,7 +146,9 @@ def create_server(engine: Engine) -> MCPServer:
             status = await engine.indexer.refresh(path or Path.cwd(), report)
             if not status.chunks:
                 raise CocodeError(
-                    status.note or f"There are no source files to search in {status.root}."
+                    status.note
+                    or f"There are no source files to search in {status.root}. Files that Git "
+                    "ignores are left out."
                 )
             answer = await engine.searcher.search(
                 status,
@@ -175,11 +185,27 @@ def create_server(engine: Engine) -> MCPServer:
 
 @contextlib.contextmanager
 def _explained():
-    """Pass on errors that tell the agent what to do. Anything else is a bug and gets logged."""
+    """Tell the agent what went wrong. By default the SDK only says that the tool failed."""
     try:
         yield
     except CocodeError as error:
         raise ToolError(str(error)) from error
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError) as error:
+        raise ToolError(
+            "The index was removed or is being rebuilt. Ask again in a moment."
+        ) from error
+    except (
+        asyncpg.PostgresConnectionError,
+        asyncpg.AdminShutdownError,
+        asyncpg.InterfaceError,
+    ) as error:
+        raise ToolError(f"The connection to PostgreSQL was lost ({error}). Ask again.") from error
+    except (asyncpg.PostgresError, OSError) as error:
+        logger.exception("The database or a file could not be used")
+        raise ToolError(f"{type(error).__name__}: {error}") from error
+    except Exception as error:
+        logger.exception("Unexpected error")
+        raise ToolError(f"Cocode has a bug here. {type(error).__name__}: {error}") from error
 
 
 def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str:
@@ -203,13 +229,15 @@ def render(status: IndexStatus, files: Sequence[FileResult], budget: int) -> str
         add("Nothing matched.")
     for number, file in enumerate(files):
         full = _IN_FULL[number] if number < len(_IN_FULL) else 0
-        add(f"\n## {file.path}")
+        if not add(f"\n## {file.path}"):
+            break
         if full and (file.imports or file.used_by):
             links = (("imports", file.imports), ("used by", file.used_by))
             add(" | ".join(f"{label} {', '.join(paths)}" for label, paths in links if paths))
         listed = 0
         for position, hit in enumerate(file.hits):
-            code = f"\n{_label(hit)}\n```{hit.language}\n{hit.content}\n```"
+            fence = "`" * max(3, *(len(ticks) + 1 for ticks in re.findall("`{3,}", hit.content)), 3)
+            code = f"\n{_label(hit)}\n{fence}{hit.language}\n{hit.content}\n{fence}"
             if position < full and add(code):
                 continue
             if listed == _LISTED:

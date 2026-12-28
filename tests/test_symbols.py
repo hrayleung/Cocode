@@ -1,5 +1,7 @@
 """Tests for symbol extraction."""
 
+import pytest
+
 from cocode_mcp.parsing import Symbol, extract_symbols
 
 
@@ -503,3 +505,64 @@ mod tests { fn works() {} }
         """The old check looked for 'spec' anywhere in the name."""
         (symbol,) = extract_symbols("def run():\n    pass\n", "python", "src/inspector.py")
         assert symbol.category == "implementation"
+
+
+class TestNamesInCpp:
+    """The name is buried in what the function returns, and in where it belongs."""
+
+    @pytest.mark.parametrize(
+        ("code", "owner", "name"),
+        [
+            ("const std::map<std::string, int>& all(int depth) { return m; }", None, "all"),
+            ("T&& take() { return std::move(v); }", None, "take"),
+            ("char** split(const char* s) { return 0; }", None, "split"),
+            ("int (*handler(int a))(double) { return 0; }", None, "handler"),
+            ("const T& Box<T>::get(int i) const { return v; }", "Box", "get"),
+            ("Box<std::string>& outer::Inner<int>::make() { return b; }", "Inner", "make"),
+            ("app::Foo::operator bool() const { return true; }", "Foo", "operator bool"),
+            ("bool Foo::operator==(const Foo& o) const { return true; }", "Foo", "operator=="),
+            ("Foo::~Foo() {}", "Foo", "~Foo"),
+            ("template <> int parse<int>(const char* s) { return 0; }", None, "parse"),
+            ("static struct point origin(void) { struct point p; return p; }", None, "origin"),
+        ],
+    )
+    def test_function(self, code, owner, name):
+        (symbol,) = extract_symbols(code, "cpp", "a.cpp")
+        assert (symbol.parent_symbol, symbol.symbol_name) == (owner, name)
+
+    def test_specialised_classes(self):
+        code = (
+            "template <> struct Hash<std::string> { int seed; };\nclass Outer::Inner { int x; };\n"
+        )
+        assert [s.symbol_name for s in extract_symbols(code, "cpp", "a.cpp")] == ["Hash", "Inner"]
+
+    def test_a_struct_without_a_name_is_no_symbol(self):
+        assert extract_symbols("static struct { int x; } point;\n", "cpp", "a.cpp") == []
+
+    def test_headers_may_be_cpp(self):
+        code = "namespace app {\nclass Cord {\n public:\n  int size() const { return n_; }\n};\n}\n"
+        symbols = extract_symbols(code, "c", "cord.h")
+        assert [(s.parent_symbol, s.symbol_name) for s in symbols] == [
+            (None, "Cord"),
+            ("Cord", "size"),
+        ]
+
+
+def test_decorators_of_typescript_methods_belong_to_them():
+    code = "class Users {\n  @Get(':id')\n  @Roles('admin')\n  find(id: string) { return id; }\n}\n"
+    find = next(s for s in extract_symbols(code, "typescript", "a.ts") if s.symbol_name == "find")
+    assert (find.line_start, find.line_end) == (2, 4)
+
+
+def test_owners_of_rust_methods():
+    code = "".join(
+        f"impl {head} {{ fn f(&self) {{}} }}\n"
+        for head in (
+            "Point",
+            "<T> Shape for Box<T>",
+            "From<u8> for crate::a::Path",
+            "It for &'a mut Ref",
+        )
+    )
+    owners = [s.parent_symbol for s in extract_symbols(code, "rust", "a.rs")]
+    assert owners == ["Point", "Box", "Path", "Ref"]
