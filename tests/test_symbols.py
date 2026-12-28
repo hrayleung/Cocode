@@ -1,7 +1,6 @@
 """Tests for symbol extraction."""
 
-import pytest
-from src.parser.symbol_extractor import extract_symbols, Symbol
+from cocode_mcp.parsing import Symbol, extract_symbols
 
 
 class TestPythonSymbolExtraction:
@@ -385,4 +384,122 @@ class TestSymbolDataclass:
         assert symbol.docstring is None
         assert symbol.parent_symbol is None
         assert symbol.visibility == "public"
+        assert symbol.category == "implementation"
+
+
+class TestTypeScriptSymbolExtraction:
+    """React and TypeScript symbols."""
+
+    def test_component_hook_and_function_expression(self):
+        code = """
+export const UserCard = ({ name }: Props) => {
+  return <div>{name}</div>;
+};
+const useAuth = () => ({ user: null });
+const legacy = function () { return 1; };
+const limit = 5;
+"""
+        symbols = extract_symbols(code, "typescript", "UserCard.tsx")
+        assert [(s.symbol_name, s.symbol_type) for s in symbols] == [
+            ("UserCard", "component"),
+            ("useAuth", "hook"),
+            ("legacy", "function"),
+        ]
+        assert symbols[0].signature == "export const UserCard = ({ name }: Props) =>"
+
+    def test_interface_type_enum_and_abstract_class(self):
+        code = """
+interface User { name: string }
+type Status = "active" | "inactive";
+enum Role { Admin, User }
+abstract class Base { run(): void {} }
+"""
+        kinds = {s.symbol_name: s.symbol_type for s in extract_symbols(code, "typescript", "t.ts")}
+        assert kinds == {
+            "User": "interface",
+            "Status": "type",
+            "Role": "enum",
+            "Base": "class",
+            "run": "method",
+        }
+
+
+class TestRanges:
+    """A symbol covers everything a reader needs to see."""
+
+    def test_decorators_are_included(self):
+        code = "@app.get('/')\n@cached\ndef home():\n    return 1\n"
+        (home,) = extract_symbols(code, "python", "app.py")
+        assert (home.line_start, home.line_end) == (1, 4)
+        assert home.signature == "def home():"
+
+    def test_rust_attributes_are_included(self):
+        code = "/// Adds.\n#[inline]\n#[must_use]\npub fn add() -> u8 { 1 }\n"
+        (add,) = extract_symbols(code, "rust", "lib.rs")
+        assert add.line_start == 2
+        assert add.docstring == "Adds."
+
+    def test_long_signature_is_joined(self):
+        code = (
+            "def search(\n    query: str,\n    limit: int = 5,\n) -> list[str]:  # noqa\n    pass\n"
+        )
+        (search,) = extract_symbols(code, "python", "s.py")
+        assert search.signature == "def search( query: str, limit: int = 5, ) -> list[str]:"
+
+    def test_nested_function_has_no_class(self):
+        code = "class A:\n    def run(self):\n        def inner():\n            pass\n"
+        owners = {s.symbol_name: s.parent_symbol for s in extract_symbols(code, "python", "a.py")}
+        assert owners == {"A": None, "run": "A", "inner": None}
+
+
+class TestOtherLanguages:
+    def test_go_receiver_and_doc_comment(self):
+        code = """package main
+
+// Name returns the display name.
+// It never fails.
+func (u *User[T]) Name() string { return u.name }
+
+// unrelated
+
+type Store interface { Get() string }
+"""
+        name, store = extract_symbols(code, "go", "user.go")
+        assert (name.parent_symbol, name.docstring) == (
+            "User",
+            "Name returns the display name.\nIt never fails.",
+        )
+        assert (store.symbol_type, store.docstring) == ("interface", None)
+
+    def test_rust_trait_impl_and_inline_tests(self):
+        code = """
+impl<T> Display for Wrapper<T> { fn fmt(&self) {} }
+trait Shape { fn area(&self) -> f64 { 0.0 } }
+mod tests { fn works() {} }
+"""
+        found = {
+            s.symbol_name: (s.parent_symbol, s.category)
+            for s in extract_symbols(code, "rust", "lib.rs")
+        }
+        assert found["fmt"] == ("Wrapper", "implementation")
+        assert found["area"] == ("Shape", "implementation")
+        assert found["works"] == (None, "test")
+
+    def test_c_and_cpp_functions(self):
+        code = "static char *copy_name(const char *src) { return 0; }\nstruct point { int x; };\nint declared(void);\n"
+        assert [s.symbol_name for s in extract_symbols(code, "c", "a.c")] == ["copy_name", "point"]
+        code = "class Pool { public: int size() { return 1; } };\nvoid ns::Pool::grow(int n) {}\n"
+        found = [
+            (s.symbol_name, s.symbol_type, s.parent_symbol)
+            for s in extract_symbols(code, "cpp", "a.cpp")
+        ]
+        assert found == [
+            ("Pool", "class", None),
+            ("size", "method", "Pool"),
+            ("grow", "method", "Pool"),
+        ]
+
+    def test_a_file_named_inspector_is_not_a_test(self):
+        """The old check looked for 'spec' anywhere in the name."""
+        (symbol,) = extract_symbols("def run():\n    pass\n", "python", "src/inspector.py")
         assert symbol.category == "implementation"

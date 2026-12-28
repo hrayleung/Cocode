@@ -1,11 +1,7 @@
 """Tests for AST-based import extraction."""
 
-import pytest
-from src.parser.ast_parser import (
-    extract_imports_ast,
-    is_language_supported,
-    get_language_from_file,
-)
+from cocode_mcp.files import get_language_from_file
+from cocode_mcp.parsing import extract_imports_ast, is_language_supported
 
 
 class TestPythonImportExtraction:
@@ -480,3 +476,33 @@ import { useEffect } from 'react';
 """
         imports = extract_imports_ast(code, "javascript")
         assert imports.count("react") == 1
+
+
+class TestImportsNeededForResolution:
+    """Details the import graph depends on."""
+
+    def test_python_keeps_names_and_relative_dots(self):
+        code = "from src.b import three\nfrom . import sibling\nfrom ..up import x as y\nfrom z import *\n"
+        assert extract_imports_ast(code, "python") == [
+            "src.b",
+            "src.b.three",
+            ".",
+            ".sibling",
+            "..up",
+            "..up.x",
+            "z",
+        ]
+
+    def test_rust_expands_crate_paths(self):
+        code = "use crate::{net::tcp, util::{self, hash as h}};\nuse super::config::*;\nmod inline { }\nuse std::fs;\n"
+        assert extract_imports_ast(code, "rust") == [
+            "crate::net::tcp",
+            "crate::util",
+            "crate::util::hash",
+            "super::config",
+            "std",
+        ]
+
+    def test_dynamic_import(self):
+        code = "const page = await import('./page');\nconst t = `require('no')`;\n"
+        assert extract_imports_ast(code, "typescript") == ["./page"]
