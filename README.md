@@ -104,6 +104,10 @@ rest continues in the background.
 | `include_tests` | Rank tests as high as other code. Default: no |
 | `top_k` | Files to return. Default: 8 |
 
+One question finds one thing. If something has several steps, such as how an image is downloaded,
+stored and shown, agents are told to ask about each step. For six such questions, a call per step
+found 85% of the files involved. A single call found 67%, with less than half as much text to read.
+
 The answer shows the best functions of the first two files in full and lists the other files with
 their best matches:
 
@@ -156,9 +160,10 @@ is used even if the file has a newer one.
 
 ## Which files are searched
 
-Python, JavaScript, TypeScript, Go, Rust, C and C++ are split into functions and classes with
-tree-sitter, and their imports are followed. C#, Java, Kotlin, PHP, Ruby, Scala, Swift, shell, SQL,
-Svelte, Vue, TOML and YAML are split at blank lines, and Markdown by heading.
+Python, JavaScript, TypeScript, Go, Rust, Swift, C and C++ are split into functions and classes with
+tree-sitter, and their imports are followed. Swift files see each other without imports, so there it
+is the types they use. C#, Java, Kotlin, PHP, Ruby, Scala, shell, SQL, Svelte, Vue, TOML and YAML are
+split at blank lines, and Markdown by heading.
 
 **What Git ignores is never read or sent.** Cocode asks Git itself which files those are, so your
 global rules count too. In folders outside Git, it follows their `.gitignore` files. Also skipped are
@@ -190,7 +195,7 @@ Measured with Django (3,025 files, 43,199 pieces) on a laptop with an Apple M2 P
 | Updating the index after an edit | 0.2 s |
 | Building the index | 5 s and 150 MB of memory, plus the time of the embedding service |
 | An answer | About 0.1 s longer than the embedding service takes for the question, which is often 0.4 s |
-| Disk space | 108 MB for cocode, mostly CocoIndex and NumPy, and 210 MB for the index |
+| Disk space | 117 MB for cocode, mostly CocoIndex and NumPy, and 210 MB for the index |
 
 ## Upgrading from 0.1
 

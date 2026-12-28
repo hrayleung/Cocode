@@ -33,7 +33,8 @@ Tests start a throwaway PostgreSQL from a local installation that has pgvector, 
 | `indexing.py` | Keeps an index current: locks, versions, status |
 | `pipeline.py` | What CocoIndex runs when files have changed |
 | `search.py` | Both searches and the ranking |
-| `imports.py` | Which file an import means |
+| `imports.py` | Which file an import means, or a type in Swift |
+| `previews.py` | The line that tells what is in a piece that is only listed |
 | `rerank.py` | Optional Cohere reranker |
 
 A tool call goes `server` → `session` → `engine` → `indexing.refresh()` → `search.search()` →
@@ -68,6 +69,12 @@ Shared tables are in the PostgreSQL schema `cocode`. Each project has its own sc
 - **CocoIndex only logs failures in single files.** `pipeline.py` collects them with an exception
   handler, which every group of files needs for itself. A batch of texts belongs to many files, so
   one refused text must not fail the batch.
+- **Pieces with nothing but imports have a vote, but are not shown.** Leaving them out of the ranking
+  did not help, and showing them says nothing.
+- **Swift files do not import each other.** Their `imports` are the types they mention, and
+  `search.py` looks up the file that defines each. A type that several files define is left out.
+- **Grammars rename their nodes,** Swift's even in patch releases. Try the oldest and the newest
+  version that `pyproject.toml` allows.
 - **Do not give the splitter a language.** Its grammars run native code, and some Ruby files made it
   end the whole process.
 - **Sort keys before writing to shared tables.** Sessions that lock the same rows in another order

@@ -18,6 +18,9 @@ Two questions: does the search put the right file first, and does that help an a
 
 Half of the questions were used for tuning. The other half was only looked at to check the result.
 
+Two sets came later and are counted on their own: 30 commit messages from Kingfisher (Swift), picked by
+the same rules, and [six questions with several steps](flows.jsonl).
+
 An answer has 8 files. MRR is the average of 1 for a right file in first place, 1/2 for second, 1/3
 for third, and so on.
 
@@ -53,6 +56,42 @@ Cohere's `rerank-v3.5` where it says reranker. 0.2 used its defaults.
 Per question, 0.2 is ahead of 0.1.2 by 0.19 MRR (95% interval 0.13 to 0.25), and of 0.1.2 with its
 reranker by 0.09 (0.04 to 0.14). On the questions that were not used for tuning, it is 0.15 (0.06 to
 0.24) and 0.08 (0.01 to 0.15). With the same embedding model as 0.1.2, the lead is as large.
+
+### Swift
+
+Version 0.2.0 split Swift at blank lines, so no piece had a name. Now it is split by function, like the
+other languages. 30 commit messages from Kingfisher:
+
+| | MRR | Right file first | In the first 5 |
+|---|---|---|---|
+| 0.2.0 | 0.67 | 60% | 73% |
+| **By function** | 0.70 | 63% | 87% |
+| 0.2.0, messages without names | 0.53 | 47% | 57% |
+| **By function**, messages without names | 0.50 | 37% | 70% |
+
+The right file is among the first five more often. Which file comes first did not change by more than
+chance: the 95% intervals for the difference in MRR are -0.04 to 0.12, and -0.10 to 0.05. The larger
+gain is in the answer itself, which now names functions where it used to show `import Foundation`.
+
+### Questions with several steps
+
+"How does an image get from a URL to the screen: an image view starts loading it, the caches are
+checked, it is downloaded, ..." Six questions like this one name 4 to 6 steps each, and 27 files carry
+them out. [flows.py](flows.py) asks them in different ways:
+
+| | Right files found | Characters to read |
+|---|---|---|
+| One question, 8 files | 56% | 11,000 |
+| One question, 15 files | 67% | 13,000 |
+| One question, 30 files | 74% | 16,000 |
+| **A question per step, 5 files each** | **85%** | 35,000 |
+| A question per step, 8 files each | 85% | 38,000 |
+| A question per step, joined to 15 files | 67% | 10,000 |
+
+One question about everything becomes one vector, which is mostly about the main topic. So the tool
+tells agents to make a call per step. Claude Haiku 5.5 got the six questions three times with that
+advice and three times without. It found 75 of 81 files either way, because it looks for the rest with
+grep. With the advice it searched twice instead of once, and opened 1.8 files instead of 2.9.
 
 ### Embedding models
 
@@ -94,6 +133,9 @@ the sets from 0.82 to 0.84.
   BM25's counts at the same speed.
 - Letting the reranker decide the order. As a third vote it adds 0.02, and it moved 15 answers up and
   2 down.
+- Naming files that several results use, but that are not among them. With the best of 13 rules, 1 in
+  80 of those was right on the tuning half. The last file of an answer is right in 1 of 22.
+- Joining the answers to several questions in one, as the table above shows.
 - An approximate index for vectors (HNSW). For 43,000 pieces it saves 20 ms per search and needs a
   minute to build.
 
@@ -148,17 +190,20 @@ run with vectors of 3,072 numbers gave 90% and 90% for the first line, and 71% a
   and configuration should rank.
 - The agent was only tested with a small model. In a trial with three tasks, Claude Sonnet 5.6 used
   cocode in two of them. It solved all three with and without it.
-- Scrapy, Caddy and Vue are well known, and their names are good. Both help grep.
+- Scrapy, Caddy, Vue and Kingfisher are well known, and their names are good. Both help grep.
+- There are only six questions with several steps. The author wrote them, and looked up the right files
+  with grep before the first search.
 
 ## Run it
 
-You need a PostgreSQL database and a key for the embedding service. The first run indexes all four
-projects, which costs about $0.65 with Google. After that, only the questions are sent.
+You need a PostgreSQL database and a key for the embedding service. The first run indexes all five
+projects, which costs about $0.75 with Google. After that, only the questions are sent.
 
 ```bash
 createdb cocode_evals
 uv run python evals/run.py --methods words meaning hybrid
 uv run python evals/run.py --half tuning          # while you change something
 uv run python evals/run.py --half held-out        # once, at the end
+uv run python evals/flows.py                      # questions with several steps
 uv run python evals/agents.py --limit 2           # needs Claude Code. About 1 cent
 ```
