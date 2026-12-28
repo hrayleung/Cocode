@@ -1,7 +1,8 @@
 """Finds the code that answers a question.
 
-Two searches run side by side: by meaning, comparing vectors, and by words, with BM25. Their
-rankings are combined, so a result that both like comes first.
+Two searches run side by side: by meaning, comparing vectors, and by words, with BM25. Each
+votes for its best results, so what both like comes first. evals/ holds the measurements behind
+the constants below.
 """
 
 from __future__ import annotations
@@ -24,36 +25,28 @@ from .rerank import Reranker
 CANDIDATES = 50  # per search
 _RERANKED = 40
 _RANK_OFFSET = 60  # the usual constant for reciprocal rank fusion
+_NEXT_PIECE = 0.3  # each further match in a file adds this share of the one before
 
-# BM25 with field weights: a word in the symbol name counts 4 times, in the path twice.
-# PostgreSQL's own ts_rank ignores how rare a word is, which matters more than anything else here.
+# BM25 with field weights: a word in the symbol name counts 4 times, in the path twice. For a
+# single word, ts_rank_cd is the sum of the weights of its positions, which is that count.
+# PostgreSQL's own rankings ignore how rare a word is, which matters more than anything else here.
+# BM25's usual correction for length is left out, because it favours tiny pieces: results got
+# better the less of it there was.
 _KEYWORDS = """
-WITH words AS (
-    SELECT DISTINCT lexeme
+WITH words AS MATERIALIZED (
+    SELECT DISTINCT quote_literal(lexeme)::tsquery AS word
     FROM unnest(to_tsvector('english', $1 || ' ' || cocode.split_identifiers($1)))
     WHERE lexeme !~ '\\\\'
+), matches AS MATERIALIZED (
+    SELECT id, word, 4 * ts_rank_cd('{{0.25, 0.25, 0.5, 1}}', search, word) AS times
+    FROM words JOIN "{schema}".chunks ON search @@ word
 ), rarity AS (
-    SELECT lexeme, ln(1 + ($2 - found + 0.5) / (found + 0.5)) AS weight
-    FROM words, LATERAL (
-        SELECT count(*)::float8 AS found FROM "{schema}".chunks
-        WHERE search @@ quote_literal(lexeme)::tsquery
-    ) AS counts
-    WHERE found > 0
+    SELECT word, ln(1 + ($2 - count(*) + 0.5) / (count(*) + 0.5)) AS weight
+    FROM matches GROUP BY word
 )
-SELECT chunk.id
-FROM "{schema}".chunks AS chunk
-CROSS JOIN LATERAL unnest(chunk.search) AS word
-JOIN rarity USING (lexeme)
-CROSS JOIN LATERAL (
-    SELECT sum(CASE field WHEN 'A' THEN 4 WHEN 'B' THEN 2 ELSE 1 END)::float8 AS times
-    FROM unnest(word.weights) AS field
-) AS counted
-WHERE chunk.search @@ (SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery FROM rarity)
-GROUP BY chunk.id
-ORDER BY sum(
-    rarity.weight * times * 2.2 / (times + 1.2 * (0.25 + 0.75 * chunk.terms / $3::float8))
-) DESC, chunk.id
-LIMIT $4
+SELECT id FROM matches JOIN rarity USING (word)
+GROUP BY id ORDER BY sum(weight * times * 2.2 / (times + 1.2)) DESC, id
+LIMIT $3
 """
 
 _ABOUT = {
@@ -123,35 +116,29 @@ class Searcher:
         scores: dict[int, float] = defaultdict(float)
         for ranking in (by_meaning, by_words):
             for rank, chunk_id in enumerate(ranking, 1):
-                scores[chunk_id] += 1 / (_RANK_OFFSET + rank)
+                scores[chunk_id] += _vote(rank)
 
         about = {category for category, words in _ABOUT.items() if words.search(question)}
         if include_tests:
             about.add("test")
-        hits = self._weigh(await self._load(status, scores), about)
+        hits = [
+            replace(hit, score=hit.score * self._weight(hit, about))
+            for hit in await self._load(status, scores)
+        ]
+        hits.sort(key=_best_first)
         if self._reranker:
             hits = await self._rerank(self._reranker, question, hits, about)
 
-        files: dict[str, FileResult] = {}
-        for hit in hits:
-            if hit.path in files:
-                files[hit.path].hits.append(hit)
-            elif len(files) < limit:
-                files[hit.path] = FileResult(hit.path, [hit])
+        files = _best_files(hits, limit)
         await self._add_neighbours(status, files, tests="test" in about)
-        return list(files.values())
+        return files
 
     async def _by_meaning(self, status: IndexStatus, question: str) -> list[int]:
-        vector = await self._embedder.query(question)
-        async with self._pool.acquire() as connection, connection.transaction():
-            # pgvector 1.0 already scans this way; 0.8 would stop after 40 results
-            await connection.execute("SET LOCAL hnsw.ef_search = 100")
-            await connection.execute("SET LOCAL hnsw.iterative_scan = strict_order")
-            rows = await connection.fetch(
-                f'SELECT id FROM "{status.schema}".chunks ORDER BY embedding <=> $1 LIMIT $2',
-                vector,
-                CANDIDATES,
-            )
+        rows = await self._pool.fetch(
+            f'SELECT id FROM "{status.schema}".chunks ORDER BY embedding <=> $1 LIMIT $2',
+            await self._embedder.query(question),
+            CANDIDATES,
+        )
         return [row["id"] for row in rows]
 
     async def _by_words(self, status: IndexStatus, words: str) -> list[int]:
@@ -159,7 +146,6 @@ class Searcher:
             _KEYWORDS.format(schema=status.schema),
             words,
             float(status.chunks),
-            max(1.0, status.average_terms),
             CANDIDATES,
         )
         return [row["id"] for row in rows]
@@ -175,33 +161,32 @@ class Searcher:
         )
         return [Hit(*row, score=scores[row["id"]]) for row in rows]
 
-    def _weigh(self, hits: list[Hit], about: set[str]) -> list[Hit]:
+    def _weight(self, hit: Hit, about: set[str]) -> float:
         """Prefer implementation code, unless the question asks for something else."""
-        weighed = [
-            replace(hit, score=hit.score * self._settings.category_weight(hit.category))
-            if hit.category not in about
-            else hit
-            for hit in hits
-        ]
-        return sorted(weighed, key=lambda hit: (-hit.score, hit.path, hit.start_line))
+        return 1.0 if hit.category in about else self._settings.category_weight(hit.category)
 
     async def _rerank(
         self, reranker: Reranker, question: str, hits: list[Hit], about: set[str]
     ) -> list[Hit]:
-        head, tail = hits[:_RERANKED], hits[_RERANKED:]
+        """Give the reranker one vote next to the two searches. Letting it decide does worse."""
+        head = hits[:_RERANKED]
         documents = [f"{hit.path} {hit.symbol}\n{hit.content}" for hit in head]
-        scores = await reranker.scores(question, documents) if head else None
-        if scores is None:
+        relevance = await reranker.scores(question, documents) if head else None
+        if relevance is None:
             return hits
-        head = [replace(hit, score=score) for hit, score in zip(head, scores, strict=True)]
-        return self._weigh(head, about) + [replace(hit, score=0.0) for hit in tail]
+        order = sorted(range(len(head)), key=lambda index: -relevance[index])
+        for rank, index in enumerate(order, 1):
+            hit = head[index]
+            head[index] = replace(hit, score=hit.score + self._weight(hit, about) * _vote(rank))
+        return sorted(head + hits[_RERANKED:], key=_best_first)
 
     async def _add_neighbours(
-        self, status: IndexStatus, files: dict[str, FileResult], *, tests: bool
+        self, status: IndexStatus, files: list[FileResult], *, tests: bool
     ) -> None:
         graph = await self._graph(status)
-        for path, result in files.items():
-            result.imports, result.used_by = graph.neighbours(path, files, limit=4, tests=tests)
+        shown = {file.path for file in files}
+        for file in files:
+            file.imports, file.used_by = graph.neighbours(file.path, shown, limit=4, tests=tests)
 
     async def _graph(self, status: IndexStatus) -> ImportGraph:
         revision, graph = self._graphs.get(status.schema, (-1, None))
@@ -212,6 +197,25 @@ class Searcher:
             )
             self._graphs[status.schema] = (status.revision, graph)
         return graph
+
+
+def _vote(rank: int) -> float:
+    return 1 / (_RANK_OFFSET + rank)
+
+
+def _best_first(hit: Hit) -> tuple[float, str, int]:
+    return -hit.score, hit.path, hit.start_line
+
+
+def _best_files(hits: Sequence[Hit], limit: int) -> list[FileResult]:
+    """Group hits, given best first. A file with several good matches beats one with a single."""
+    files: dict[str, FileResult] = {}
+    scores: dict[str, float] = defaultdict(float)
+    for hit in hits:
+        file = files.setdefault(hit.path, FileResult(hit.path, []))
+        scores[hit.path] += hit.score * _NEXT_PIECE ** len(file.hits)
+        file.hits.append(hit)
+    return sorted(files.values(), key=lambda file: -scores[file.path])[:limit]
 
 
 def _names(stored: str | list[str]) -> list[str]:

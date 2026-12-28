@@ -144,6 +144,19 @@ async def test_a_rejected_key_stops_everything_at_once():
     assert len(calls) == 1
 
 
+async def test_an_empty_account_is_not_retried(no_waiting):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx2.Response(429, json={"error": {"type": "insufficient_quota"}})
+
+    embedder = Embedder(PROVIDERS["openai"], "secret", client=client_for(handler))
+    with pytest.raises(CocodeError, match="OPENAI_API_KEY has no credit left"):
+        await embedder.documents(["a", "b"])
+    assert len(calls) == 1 and not no_waiting
+
+
 async def test_an_outage_never_switches_provider():
     """0.1 fell back to OpenAI after one timeout, then compared vectors of different models."""
     hosts = set()

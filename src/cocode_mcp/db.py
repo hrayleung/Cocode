@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS cocode.indexes (
     revision integer NOT NULL DEFAULT 0,
     files integer NOT NULL DEFAULT 0,
     chunks integer NOT NULL DEFAULT 0,
-    average_terms real NOT NULL DEFAULT 1,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 

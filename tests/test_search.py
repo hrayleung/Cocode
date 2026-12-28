@@ -6,7 +6,7 @@ import httpx2
 import pytest
 
 from cocode_mcp.rerank import Reranker
-from cocode_mcp.search import Searcher
+from cocode_mcp.search import Hit, Searcher, _best_files
 
 
 @pytest.fixture
@@ -67,12 +67,12 @@ async def test_tests_and_docs_rank_lower_unless_asked_for(ask):
     order = [file.path for file in await ask("callback handler state")]
     assert order[0] == "app/callbacks.py"
     assert order.index("tests/test_callbacks.py") > order.index("docs/callbacks.md")
-    asked = [file.path for file in await ask("which test covers the callback handler state")]
-    assert asked[0] == "tests/test_callbacks.py"
-    flagged = [
-        file.path for file in await ask("callback handler updates state", include_tests=True)
-    ]
-    assert flagged.index("tests/test_callbacks.py") < 2
+    for question, options in (
+        ("which test covers the callback handler state", {}),
+        ("callback handler updates state", {"include_tests": True}),
+    ):
+        order = [file.path for file in await ask(question, **options)]
+        assert order.index("tests/test_callbacks.py") < 2
 
 
 async def test_extra_identifiers_help(ask):
@@ -105,7 +105,7 @@ async def test_new_files_appear_in_the_graph(settings, pool, embedder, indexer, 
     assert files[0].used_by == ["app/extra.py"]
 
 
-async def test_reranker_order_and_outage(settings, pool, embedder, indexer, project):
+async def test_reranker_has_one_vote_and_may_fail(settings, pool, embedder, indexer, project):
     status = await indexer.refresh(project)
     down = False
 
@@ -113,18 +113,30 @@ async def test_reranker_order_and_outage(settings, pool, embedder, indexer, proj
         if down:
             return httpx2.Response(500)
         documents = json.loads(request.content)["documents"]
-        return httpx2.Response(
-            200,
-            json={
-                "results": [
-                    {"index": i, "relevance_score": 0.9 if "Persist" in text else 0.1}
-                    for i, text in enumerate(documents)
-                ]
-            },
-        )
+        scores = [float("show_7" in text) for text in documents]
+        results = [{"index": i, "relevance_score": score} for i, score in enumerate(scores)]
+        return httpx2.Response(200, json={"results": results})
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    searcher = Searcher(settings, pool, embedder, Reranker("key", "rerank", client))
-    assert (await searcher.search(status, "callback handler"))[0].path == "app/state.py"
+    reranked = Searcher(settings, pool, embedder, Reranker("key", "rerank", client))
+    question = "callback handler state"
+
+    async def order(searcher):
+        return [file.path for file in await searcher.search(status, question)]
+
+    before, after = await order(Searcher(settings, pool, embedder)), await order(reranked)
+    assert after.index("app/noise.py") < before.index("app/noise.py")
+    assert after[0] == before[0] == "app/callbacks.py"  # one vote does not overrule the other two
     down = True
-    assert (await searcher.search(status, "callback handler"))[0].path == "app/callbacks.py"
+    assert await order(reranked) == before
+
+
+def test_several_good_matches_beat_a_single_one():
+    def hit(path, score):
+        return Hit(0, path, "implementation", "python", "function", "f", "", 1, 2, "", score)
+
+    hits = [hit("one.py", 0.030), hit("many.py", 0.029), hit("many.py", 0.028), hit("low.py", 0.01)]
+    assert [file.path for file in _best_files(hits, limit=2)] == ["many.py", "one.py"]
+    # A crowd of weak matches does not: each one counts for less than the one before
+    crowd = [hit("strong.py", 0.030), *[hit("crowd.py", 0.015)] * 40]
+    assert _best_files(crowd, limit=1)[0].path == "strong.py"

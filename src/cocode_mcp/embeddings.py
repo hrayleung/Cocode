@@ -255,7 +255,7 @@ class Embedder:
                     raise self.failure from error
                 wait = 0.0
             else:
-                if last or reply.status_code not in _RETRY_STATUS:
+                if last or reply.status_code not in _RETRY_STATUS or _is_out_of_credit(reply):
                     return reply
                 wait = _requested_wait(reply)
             await asyncio.sleep(min(60, wait or 2 ** (attempt - 1)) + random.random() / 2)
@@ -267,6 +267,11 @@ class Embedder:
         message = re.sub(r"\s+", " ", reply.text)[:300]
         if _is_key_error(reply):
             self.failure = CocodeError(f"{label} rejected the API key. Check {names}.")
+        elif _is_out_of_credit(reply):
+            self.failure = CocodeError(
+                f"The {label} account behind {names} has no credit left. Add credit, or choose "
+                "another EMBEDDING_PROVIDER."
+            )
         elif reply.status_code == 429:
             self.failure = CocodeError(
                 f"{label}'s rate limit or quota was reached. Files indexed so far are kept, so "
@@ -282,6 +287,13 @@ class Embedder:
 def _is_key_error(reply: httpx2.Response) -> bool:
     # Google reports a bad key as a plain 400
     return reply.status_code in {401, 403} or "API_KEY_INVALID" in reply.text
+
+
+def _is_out_of_credit(reply: httpx2.Response) -> bool:
+    # OpenAI reports this with the status of a rate limit, but waiting does not help
+    return reply.status_code == 402 or (
+        reply.status_code == 429 and "insufficient_quota" in reply.text
+    )
 
 
 def _requested_wait(reply: httpx2.Response) -> float:

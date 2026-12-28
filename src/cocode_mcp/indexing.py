@@ -12,7 +12,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import re
 import shutil
 import time
 import uuid
@@ -37,7 +36,6 @@ from .parsing import extract_imports_ast
 logger = logging.getLogger(__name__)
 
 INDEX_VERSION = 1  # raise when the tables below change
-HNSW_FROM = 10_000  # chunks; below this, comparing every vector is fast and exact
 
 Report = Callable[[int, str], Awaitable[None]]
 
@@ -63,7 +61,6 @@ class ChunkRow:
     start_line: int
     end_line: int
     content: str
-    terms: int
     embedding: NDArray[np.float32]
 
 
@@ -76,7 +73,11 @@ class FileRow:
 
 
 # The search column is computed by PostgreSQL, so it can never disagree with the content.
-_SEARCH_COLUMN = """
+# There is no index on the vectors: comparing a question with all of them is exact, and takes 25 ms
+# for 43,000 chunks. An HNSW index would save 20 ms and need a minute to build. Keeping the vectors
+# inside the rows (storage main) halves the time.
+_TABLE_SETUP = """
+ALTER TABLE "{schema}".chunks ALTER COLUMN embedding SET STORAGE MAIN;
 ALTER TABLE "{schema}".chunks ADD COLUMN IF NOT EXISTS search tsvector GENERATED ALWAYS AS (
     setweight(to_tsvector('english', symbol || ' ' || cocode.split_identifiers(symbol)), 'A') ||
     setweight(to_tsvector('english', cocode.split_identifiers(path)), 'B') ||
@@ -85,8 +86,6 @@ ALTER TABLE "{schema}".chunks ADD COLUMN IF NOT EXISTS search tsvector GENERATED
 CREATE INDEX IF NOT EXISTS chunks_search ON "{schema}".chunks USING gin (search);
 CREATE INDEX IF NOT EXISTS chunks_path ON "{schema}".chunks (path);
 """
-
-_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
 
 @coco.fn.as_async(batching=True, max_batch_size=300, max_in_flight=4)
@@ -141,7 +140,6 @@ async def _index_file(
                 start_line=piece.start_line,
                 end_line=piece.end_line,
                 content=piece.content,
-                terms=len(_WORD.findall(piece.content)),
                 embedding=vector,
             )
         )
@@ -161,7 +159,7 @@ async def _index_repository(
         pg_schema_name=schema,
     )
     chunks.declare_sql_command_attachment(
-        name="search", setup_sql=_SEARCH_COLUMN.format(schema=schema)
+        name="setup", setup_sql=_TABLE_SETUP.format(schema=schema)
     )
     files = await postgres.mount_table_target(
         POSTGRES,
@@ -191,7 +189,6 @@ class IndexStatus:
     revision: int
     files: int
     chunks: int
-    average_terms: float
     note: str = ""  # why results may be incomplete, for the agent
 
 
@@ -206,6 +203,7 @@ class _Repo:
     failures: list[BaseException] = field(default_factory=list)
     started_at: float = 0.0
     status: IndexStatus | None = None
+    snapshot: dict[str, tuple[int, int, int]] = field(default_factory=dict)  # what status is for
     done: int = 0  # files handled by the update that is running now
 
     def close(self) -> None:
@@ -286,6 +284,11 @@ class Indexer:
                 return repo.status  # an update that began after this request has already finished
             started_at = time.monotonic()
             stored = await self._stored(repo)
+            matcher = RepoMatcher(repo.root, self._settings.max_file_bytes)
+            snapshot = await asyncio.to_thread(matcher.snapshot)
+            if stored and stored == repo.status and snapshot == repo.snapshot:
+                repo.started_at = started_at
+                return stored  # CocoIndex would find nothing to do, but takes longer to say so
             usable = stored if stored and stored.chunks else None
             async with self._exclusive(repo, wait=usable is None) as mine:
                 if usable and not mine:
@@ -297,6 +300,7 @@ class Indexer:
                 await self._open(repo)
                 changed = await self._update(repo)
                 repo.status = await self._record(repo, changed)
+                repo.snapshot = snapshot
                 repo.started_at = started_at
             return repo.status
 
@@ -385,9 +389,6 @@ class Indexer:
                     revision = revision + 1,
                     files = (SELECT count(*) FROM "{repo.schema}".files),
                     chunks = (SELECT count(*) FROM "{repo.schema}".chunks),
-                    average_terms = (
-                        SELECT coalesce(avg(terms), 1) FROM "{repo.schema}".chunks
-                    ),
                     updated_at = now()
                 WHERE schema_name = $1
                 """,
@@ -395,11 +396,6 @@ class Indexer:
             )
             status = await self._stored(repo)
             assert status
-            if status.chunks >= HNSW_FROM:
-                await self._pool.execute(
-                    f'CREATE INDEX IF NOT EXISTS chunks_embedding ON "{repo.schema}".chunks '
-                    "USING hnsw (embedding halfvec_cosine_ops)"
-                )
         if repo.failures:
             first = repo.failures[0]
             logger.warning("%d files failed in %s", len(repo.failures), repo.root, exc_info=first)
@@ -416,7 +412,7 @@ class Indexer:
     async def _stored(self, repo: _Repo) -> IndexStatus | None:
         """The last recorded state, if it was built with the current model and format."""
         row = await self._pool.fetchrow(
-            "SELECT revision, files, chunks, average_terms FROM cocode.indexes "
+            "SELECT revision, files, chunks FROM cocode.indexes "
             "WHERE schema_name = $1 AND fingerprint = $2",
             repo.schema,
             self._fingerprint,
@@ -434,11 +430,10 @@ class Indexer:
             return replace(stored, note=note)
         ready = await self._pool.fetchval("SELECT to_regclass($1)", f'"{repo.schema}".chunks')
         row = ready and await self._pool.fetchrow(
-            "SELECT count(DISTINCT path), count(*), coalesce(avg(terms), 1) "
-            f'FROM "{repo.schema}".chunks'
+            f'SELECT count(DISTINCT path), count(*) FROM "{repo.schema}".chunks'
         )
-        files, chunks, average = row or (0, 0, 1.0)
-        return IndexStatus(repo.schema, repo.root, 0, files, chunks, float(average), note)
+        files, chunks = row or (0, 0)
+        return IndexStatus(repo.schema, repo.root, 0, files, chunks, note)
 
     async def _drop(self, repo: _Repo) -> bool:
         repo.close()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 from functools import lru_cache
 from pathlib import Path, PurePath
@@ -143,7 +145,7 @@ class RepoMatcher(FilePathMatcher):
         self._max_file_bytes = max_file_bytes
         self._defaults = GitIgnoreSpec.from_lines(DEFAULT_EXCLUDES)
         self._local = self._read(root / ".git" / "info" / "exclude")
-        self._specs: dict[PurePath, GitIgnoreSpec | None] = {}
+        self._specs: dict[str, GitIgnoreSpec | None] = {}
 
     @staticmethod
     def _read(path: Path) -> GitIgnoreSpec | None:
@@ -152,29 +154,55 @@ class RepoMatcher(FilePathMatcher):
         except (OSError, UnicodeDecodeError):
             return None
 
-    def _spec(self, directory: PurePath) -> GitIgnoreSpec | None:
-        if directory not in self._specs:
-            self._specs[directory] = self._read(self._root / directory / ".gitignore")
-        return self._specs[directory]
-
-    def _ignored(self, path: PurePath, *, is_dir: bool) -> bool:
-        suffix = "/" if is_dir else ""
-        if self._defaults.match_file(path.as_posix() + suffix):
+    def _ignored(self, path: str) -> bool:
+        """Whether a path is ignored. Folders end with a slash."""
+        if self._defaults.match_file(path):
             return True
-        for directory in path.parents:  # nearest first
-            if spec := self._spec(directory):
-                verdict = spec.check_file(path.relative_to(directory).as_posix() + suffix).include
+        cut = len(path) - 1
+        while cut > 0:  # nearest .gitignore first
+            cut = path.rfind("/", 0, cut) + 1
+            folder = path[:cut]
+            if folder not in self._specs:
+                self._specs[folder] = self._read(self._root / folder / ".gitignore")
+            if spec := self._specs[folder]:
+                verdict = spec.check_file(path[cut:]).include
                 if verdict is not None:
                     return verdict
-        return bool(self._local and self._local.match_file(path.as_posix() + suffix))
+            cut -= 1
+        return bool(self._local and self._local.match_file(path))
 
     def is_dir_included(self, path: PurePath) -> bool:
-        return path == PurePath(".") or not self._ignored(path, is_dir=True)
+        return path == PurePath(".") or not self._ignored(f"{path.as_posix()}/")
 
     def is_file_included(self, path: PurePath) -> bool:
-        if path.suffix.lower() not in LANGUAGES or self._ignored(path, is_dir=False):
+        if path.suffix.lower() not in LANGUAGES or self._ignored(path.as_posix()):
             return False
         try:
             return (self._root / path).stat().st_size <= self._max_file_bytes
         except OSError:
             return False
+
+    def snapshot(self) -> dict[str, tuple[int, int, int]]:
+        """Every source file with its times and size. If two are equal, nothing changed.
+
+        Sees the same files as CocoIndex's walk, including those behind links to folders.
+        """
+        found: dict[str, tuple[int, int, int]] = {}
+        folders: list[tuple[str, frozenset[tuple[int, int]]]] = [("", frozenset())]
+        while folders:
+            folder, above = folders.pop()
+            with contextlib.suppress(OSError):  # a folder that is gone or may not be read
+                here = os.stat(self._root / folder)
+                if (here.st_dev, here.st_ino) in above:  # a link back to where we came from
+                    continue
+                above |= {(here.st_dev, here.st_ino)}
+                with os.scandir(self._root / folder) as entries:
+                    for entry in entries:
+                        path = folder + entry.name
+                        if entry.is_dir():
+                            if not self._ignored(f"{path}/"):
+                                folders.append((f"{path}/", above))
+                        elif self.is_file_included(PurePath(path)) and entry.is_file():
+                            stat = entry.stat()
+                            found[path] = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        return found

@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from cocoindex.connectors import localfs
 
 from cocode_mcp import db
 from cocode_mcp.config import CocodeError, Settings
+from cocode_mcp.files import RepoMatcher
 from cocode_mcp.indexing import Indexer
 
 from .conftest import FakeEmbedder
@@ -43,6 +45,61 @@ async def test_nothing_is_sent_when_nothing_changed(indexer, embedder, repo):
     embedder.sent.clear()
     again = await indexer.refresh(repo)
     assert embedder.sent == [] and again.revision == first.revision
+
+
+async def test_cocoindex_is_not_even_asked_when_nothing_changed(indexer, repo, monkeypatch):
+    first = await indexer.refresh(repo)
+    monkeypatch.setattr(indexer, "_update", None)  # calling it would fail
+    assert await indexer.refresh(repo) == first
+
+
+async def test_the_shortcut_sees_the_same_files_as_cocoindex(tmp_path):
+    """Otherwise a change in a file that only CocoIndex sees would go unnoticed."""
+    root, outside = tmp_path / "project", tmp_path / "shared"
+    files = {
+        root / ".gitignore": "build/\n*.gen.py\n/local.py\n!keep.gen.py\n",
+        root / "local.py": "",
+        root / "app" / "local.py": "",
+        root / "app" / "a.gen.py": "",
+        root / "app" / "keep.gen.py": "",
+        root / "app" / ".gitignore": "!a.gen.py\nsecret/\n",
+        root / "app" / "secret" / "s.py": "",
+        root / "app" / "build" / "out.py": "",
+        root / "app" / "notes.txt": "",
+        root / "node_modules" / "x" / "index.js": "",
+        root / "large.py": "#" * 2_000,
+        root / ".git" / "info" / "exclude": "mine.py\n",
+        root / "app" / "mine.py": "",
+        outside / "util.py": "",
+        outside / "deep" / "more.go": "",
+    }
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (root / "linked").symlink_to(outside)
+    (root / "app" / "loop").symlink_to(root)
+    (root / "app" / "dangling.py").symlink_to(root / "nowhere.py")
+
+    walk = localfs.walk_dir(root, recursive=True, path_matcher=RepoMatcher(root, 1_000))
+    seen = {path async for path, _ in walk.items()}
+    assert seen == {
+        "app/a.gen.py",
+        "app/keep.gen.py",
+        "app/local.py",
+        "linked/deep/more.go",
+        "linked/util.py",
+    }
+    assert set(RepoMatcher(root, 1_000).snapshot()) == seen
+
+
+async def test_a_change_behind_a_link_is_noticed(indexer, pool, repo, tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "util.py").write_text("def old_name():\n    return 'something to find'\n")
+    (repo / "app" / "linked").symlink_to(shared)
+    await indexer.refresh(repo)
+    (shared / "util.py").write_text("def new_name():\n    return 'something to find'\n")
+    assert await lines(pool, await indexer.refresh(repo), "new_name") == (1, 2)
 
 
 async def test_editing_one_function_sends_only_that_function(indexer, pool, embedder, repo):
