@@ -80,6 +80,14 @@ async def test_extra_identifiers_help(ask):
     assert "app/httpClient.ts" in [file.path for file in files[:2]]
 
 
+async def test_no_file_is_listed_twice(ask):
+    files = await ask("callback handler update state", include_tests=True)
+    assert len({file.path for file in files}) == len(files)
+    for file in files:
+        near = [*file.imports, *file.used_by]
+        assert len(set(near)) == len(near) and file.path not in near
+
+
 async def test_limit_and_neighbours(ask):
     (only,) = await ask("callback handler update state", limit=1)
     assert only.imports == ["app/state.py"] and only.used_by == []
