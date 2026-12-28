@@ -67,6 +67,7 @@ class Engine:
             pool = await db.connect(self.settings.database_url)
             await db.forget_unused_vectors(pool)
             self.indexer = Indexer(self.settings, pool, embedder)
+            await self.indexer.forget_deleted_projects()
             self.searcher = Searcher(self.settings, pool, embedder, self._reranker)
             self._embedder, self._pool = embedder, pool
 

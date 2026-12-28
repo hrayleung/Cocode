@@ -259,6 +259,22 @@ class Indexer:
             repo.status = None
         return existed
 
+    async def forget_deleted_projects(self) -> None:
+        """Remove the indexes of folders that are gone, such as finished worktrees.
+
+        Only those with records on this computer: others may share the database.
+        """
+        rows = await self._pool.fetch(
+            "SELECT schema_name, path FROM cocode.indexes "
+            "WHERE updated_at < now() - interval '1 day'"
+        )
+        for row in rows:
+            repo = _Repo(Path(row["path"]), row["schema_name"])
+            if self._folder(repo).exists() and not repo.root.exists():
+                async with self._exclusive(repo, wait=False) as mine:
+                    if mine:
+                        await self._drop(repo)
+
     async def close(self) -> None:
         for task in list(self._tasks):
             task.cancel()

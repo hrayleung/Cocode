@@ -240,6 +240,30 @@ async def test_clear(indexer, pool, settings, repo):
     assert (await indexer.refresh(repo)).chunks == status.chunks
 
 
+async def test_indexes_of_deleted_folders_are_removed(
+    settings, pool, embedder, indexer, repo, tmp_path
+):
+    worktree, elsewhere = tmp_path / "worktree", tmp_path / "elsewhere"
+    for copy in (worktree, elsewhere):
+        shutil.copytree(repo, copy)
+    kept, gone, other = [await indexer.refresh(path) for path in (repo, worktree, elsewhere)]
+    await indexer.close()
+    shutil.rmtree(worktree)
+    shutil.rmtree(elsewhere)
+    # As if it had been indexed by another computer that uses the same database
+    shutil.rmtree(settings.home / "state" / other.schema)
+
+    fresh = Indexer(settings, pool, embedder)
+    await fresh.forget_deleted_projects()
+    assert await pool.fetchval("SELECT count(*) FROM cocode.indexes") == 3  # not on the first day
+    await pool.execute("UPDATE cocode.indexes SET updated_at = now() - interval '2 days'")
+    await fresh.forget_deleted_projects()
+    left = {row["schema_name"] for row in await pool.fetch("SELECT * FROM cocode.indexes")}
+    assert left == {kept.schema, other.schema}
+    assert await pool.fetchval("SELECT to_regnamespace($1)", gone.schema) is None
+    assert not (settings.home / "state" / gone.schema).exists()
+
+
 async def test_unsuitable_paths(indexer, tmp_path):
     with pytest.raises(CocodeError, match="no directory"):
         await indexer.refresh(tmp_path / "missing")
