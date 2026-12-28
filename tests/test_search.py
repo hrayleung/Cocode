@@ -44,7 +44,7 @@ async def ask(settings, pool, embedder, indexer, project):
     searcher = Searcher(settings, pool, embedder)
 
     async def ask(question, **options):
-        return await searcher.search(status, question, **options)
+        return (await searcher.search(status, question, **options)).files
 
     return ask
 
@@ -101,8 +101,21 @@ async def test_new_files_appear_in_the_graph(settings, pool, embedder, indexer, 
     (project / "app" / "extra.py").write_text(
         "from app.callbacks import CallbackHandler\nVALUE = CallbackHandler()\n"
     )
-    files = await searcher.search(await indexer.refresh(project), "callback handler", limit=1)
-    assert files[0].used_by == ["app/extra.py"]
+    answer = await searcher.search(await indexer.refresh(project), "callback handler", limit=1)
+    assert answer.files[0].used_by == ["app/extra.py"]
+
+
+async def test_words_still_work_without_the_embedding_service(
+    settings, pool, embedder, indexer, project
+):
+    status = await indexer.refresh(project)
+    searcher = Searcher(settings, pool, embedder)
+    embedder.offline = True
+    answer = await searcher.search(status, "how does the callback handler update state")
+    assert answer.files[0].path == "app/callbacks.py"
+    assert answer.note.startswith("The fake provider is offline. Until then, results only match")
+    embedder.offline = False
+    assert (await searcher.search(status, "callback handler")).note == ""
 
 
 async def test_reranker_has_one_vote_and_may_fail(settings, pool, embedder, indexer, project):
@@ -122,7 +135,7 @@ async def test_reranker_has_one_vote_and_may_fail(settings, pool, embedder, inde
     question = "callback handler state"
 
     async def order(searcher):
-        return [file.path for file in await searcher.search(status, question)]
+        return [file.path for file in (await searcher.search(status, question)).files]
 
     before, after = await order(Searcher(settings, pool, embedder)), await order(reranked)
     assert after.index("app/noise.py") < before.index("app/noise.py")

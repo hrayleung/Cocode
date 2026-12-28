@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from cocode_mcp import db
-from cocode_mcp.config import Settings
+from cocode_mcp.config import CocodeError, Settings
 from cocode_mcp.indexing import Indexer
 
 
@@ -80,6 +80,7 @@ class FakeEmbedder:
         self.failure = None
         self.sent: list[str] = []
         self.break_on = ""
+        self.offline = False  # for questions
         self.delay = 0.0
 
     def document(self, title: str, text: str) -> str:
@@ -93,6 +94,8 @@ class FakeEmbedder:
         return np.array([self._vector(text) for text in texts], dtype=np.float32)
 
     async def query(self, text):
+        if self.offline:
+            raise CocodeError("The fake provider is offline.")
         return self._vector(text)
 
     async def close(self):

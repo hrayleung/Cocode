@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 
 import asyncpg
 
-from .config import Settings
+from .config import CocodeError, Settings
 from .embeddings import Embedder
 from .imports import ImportGraph
 from .indexing import IndexStatus
@@ -85,6 +85,12 @@ class FileResult:
     used_by: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Answer:
+    files: list[FileResult]  # best first
+    note: str = ""  # why the answer may be worse than usual, for the agent
+
+
 class Searcher:
     def __init__(
         self,
@@ -107,12 +113,22 @@ class Searcher:
         limit: int = 8,
         identifiers: Sequence[str] = (),
         include_tests: bool = False,
-    ) -> list[FileResult]:
-        """Return up to `limit` files, best first."""
+    ) -> Answer:
+        """Find up to `limit` files. Without the embedding service, only by words."""
         words = " ".join([question, *identifiers])
         by_meaning, by_words = await asyncio.gather(
-            self._by_meaning(status, question), self._by_words(status, words)
+            self._by_meaning(status, question),
+            self._by_words(status, words),
+            return_exceptions=True,
         )
+        if isinstance(by_words, BaseException):
+            raise by_words
+        note = ""
+        if isinstance(by_meaning, CocodeError):
+            note = f"{by_meaning} Until then, results only match words, not meaning."
+            by_meaning = []
+        elif isinstance(by_meaning, BaseException):
+            raise by_meaning
         scores: dict[int, float] = defaultdict(float)
         for ranking in (by_meaning, by_words):
             for rank, chunk_id in enumerate(ranking, 1):
@@ -131,7 +147,7 @@ class Searcher:
 
         files = _best_files(hits, limit)
         await self._add_neighbours(status, files, tests="test" in about)
-        return files
+        return Answer(files, note)
 
     async def _by_meaning(self, status: IndexStatus, question: str) -> list[int]:
         rows = await self._pool.fetch(

@@ -148,7 +148,9 @@ async def run(arguments: argparse.Namespace) -> None:
                     # Questions written by hand contain no names to begin with
                     for form in ("as written", "no names")[: 1 if q.symbol else 2]:
                         text = q.question if form == "as written" else q.plain
-                        found = [f.path for f in await searcher.search(status, text, limit=LIMIT)]
+                        found = [
+                            f.path for f in (await searcher.search(status, text, limit=LIMIT)).files
+                        ]
                         results.append((method, q, form, found, Score.of(found, q.files)))
     finally:
         await indexer.close()

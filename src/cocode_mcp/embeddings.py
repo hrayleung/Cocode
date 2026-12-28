@@ -21,7 +21,11 @@ from .config import CocodeError, Settings
 
 Vector = NDArray[np.float32]
 
-_ATTEMPTS = 6
+# Attempts, seconds per attempt, longest wait in between. Indexing can sit out a rate limit. With a
+# question somebody is waiting, and a search by words is still possible.
+_PATIENCE_INDEXING = (6, 60, 60)
+_PATIENCE_QUESTION = (2, 10, 2)
+_ATTEMPTS_OFFLINE = 3
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 _MAX_CONCURRENT = 4
 
@@ -134,6 +138,10 @@ PROVIDERS = {
 }
 
 
+class _Lasting(CocodeError):
+    """An error that would repeat for every request, such as a rejected key."""
+
+
 class Embedder:
     """Turns text into vectors with one provider and one model.
 
@@ -156,11 +164,10 @@ class Embedder:
         self._headers = {
             provider.header: f"Bearer {key}" if provider.header == "Authorization" else key
         }
-        self._client = client or httpx2.AsyncClient(timeout=60)
+        self._client = client or httpx2.AsyncClient()
         self._slots = asyncio.Semaphore(_MAX_CONCURRENT)
         self._queries: OrderedDict[str, Vector] = OrderedDict()
-        # Set by the first error that would repeat for every request, such as a rejected key.
-        # Later calls fail at once instead of trying again for each remaining file.
+        # Set while indexing by the first lasting error, so that the remaining files fail at once
         self.failure: CocodeError | None = None
 
     @classmethod
@@ -174,8 +181,9 @@ class Embedder:
         key = next((value for name in provider.key_names if (value := os.environ.get(name))), "")
         if not key:
             raise CocodeError(
-                f"No API key for {provider.label}. Set {' or '.join(provider.key_names)}, "
-                "or choose another EMBEDDING_PROVIDER."
+                f"No API key for {provider.label}. Set {' or '.join(provider.key_names)} in the "
+                f"environment or in {settings.home / '.env'}, or choose another "
+                "EMBEDDING_PROVIDER."
             )
         return cls(provider, key, settings.embedding_model, settings.embedding_dimensions)
 
@@ -219,9 +227,17 @@ class Embedder:
     async def _send(self, texts: list[str], *, query: bool) -> Vector:
         if self.failure and not query:
             raise self.failure
+        try:
+            return await self._request(texts, query)
+        except _Lasting as error:
+            if not query:
+                self.failure = error
+            raise
+
+    async def _request(self, texts: list[str], query: bool) -> Vector:
         body = self._provider.body(self._model, self.dimensions, texts, query)
         async with self._slots:
-            reply = await self._post(body)
+            reply = await self._post(body, _PATIENCE_QUESTION if query else _PATIENCE_INDEXING)
         if reply.status_code in {400, 413} and len(texts) > 1 and not _is_key_error(reply):
             # One bad text or a batch over the token limit: halve it to find or avoid the problem
             middle = len(texts) // 2
@@ -240,25 +256,28 @@ class Embedder:
             )
         return vectors
 
-    async def _post(self, body: dict[str, Any]) -> httpx2.Response:
+    async def _post(self, body: dict[str, Any], patience: tuple[int, int, int]) -> httpx2.Response:
         url = self._provider.url.format(model=self._model)
-        for attempt in range(1, _ATTEMPTS + 1):
-            last = attempt == _ATTEMPTS
+        attempts, timeout, longest_wait = patience
+        for attempt in range(1, attempts + 1):
             try:
-                reply = await self._client.post(url, headers=self._headers, json=body)
+                reply = await self._client.post(
+                    url, headers=self._headers, json=body, timeout=timeout
+                )
             except httpx2.TransportError as error:
-                if last:
-                    self.failure = CocodeError(
+                if attempt == min(attempts, _ATTEMPTS_OFFLINE):
+                    raise _Lasting(
                         f"Could not reach {self._provider.label} ({type(error).__name__}). "
                         "Check the network connection."
-                    )
-                    raise self.failure from error
+                    ) from error
                 wait = 0.0
             else:
-                if last or reply.status_code not in _RETRY_STATUS or _is_out_of_credit(reply):
+                final = attempt == attempts or _is_out_of_credit(reply)
+                if final or reply.status_code not in _RETRY_STATUS:
                     return reply
                 wait = _requested_wait(reply)
-            await asyncio.sleep(min(60, wait or 2 ** (attempt - 1)) + random.random() / 2)
+            pause = min(longest_wait, wait or 2 ** (attempt - 1))
+            await asyncio.sleep(pause + random.random() / 2)
         raise AssertionError("unreachable")
 
     def _error(self, reply: httpx2.Response) -> CocodeError:
@@ -266,22 +285,20 @@ class Embedder:
         names = " or ".join(self._provider.key_names)
         message = re.sub(r"\s+", " ", reply.text)[:300]
         if _is_key_error(reply):
-            self.failure = CocodeError(f"{label} rejected the API key. Check {names}.")
-        elif _is_out_of_credit(reply):
-            self.failure = CocodeError(
+            return _Lasting(f"{label} rejected the API key. Check {names}.")
+        if _is_out_of_credit(reply):
+            return _Lasting(
                 f"The {label} account behind {names} has no credit left. Add credit, or choose "
                 "another EMBEDDING_PROVIDER."
             )
-        elif reply.status_code == 429:
-            self.failure = CocodeError(
+        if reply.status_code == 429:
+            return _Lasting(
                 f"{label}'s rate limit or quota was reached. Files indexed so far are kept, so "
                 f"asking again later continues from there. {message}"
             )
-        elif reply.status_code == 404:
-            self.failure = CocodeError(f"{label} has no model called {self._model!r}.")
-        else:
-            return CocodeError(f"{label} returned an error ({reply.status_code}): {message}")
-        return self.failure
+        if reply.status_code == 404:
+            return _Lasting(f"{label} has no model called {self._model!r}.")
+        return CocodeError(f"{label} returned an error ({reply.status_code}): {message}")
 
 
 def _is_key_error(reply: httpx2.Response) -> bool:

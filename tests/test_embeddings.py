@@ -157,6 +157,21 @@ async def test_an_empty_account_is_not_retried(no_waiting):
     assert len(calls) == 1 and not no_waiting
 
 
+async def test_a_question_does_not_wait_long(no_waiting):
+    limited = google(lambda _: httpx2.Response(429, headers={"retry-after": "60"}))
+    with pytest.raises(CocodeError, match="rate limit"):
+        await limited.query("anything")
+    assert len(no_waiting) == 1 and no_waiting[0] < 3
+
+
+async def test_a_failed_question_does_not_stop_an_index_in_progress():
+    replies = [httpx2.Response(429), httpx2.Response(429)]
+    embedder = google(lambda request: replies.pop() if replies else google_reply(request))
+    with pytest.raises(CocodeError, match="rate limit"):
+        await embedder.query("anything")
+    assert (await embedder.documents(["abc"]))[0][0] == 3
+
+
 async def test_an_outage_never_switches_provider():
     """0.1 fell back to OpenAI after one timeout, then compared vectors of different models."""
     hosts = set()

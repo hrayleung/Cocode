@@ -8,6 +8,7 @@ import contextlib
 import logging
 import sys
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -138,14 +139,15 @@ def create_server(engine: Engine) -> MCPServer:
                 raise CocodeError(
                     status.note or f"There are no source files to search in {status.root}."
                 )
-            files = await engine.searcher.search(
+            answer = await engine.searcher.search(
                 status,
                 query,
                 limit=top_k,
                 identifiers=identifiers or (),
                 include_tests=include_tests,
             )
-        return render(status, files, engine.settings.output_chars)
+        notes = " ".join(filter(None, (status.note, answer.note)))
+        return render(replace(status, note=notes), answer.files, engine.settings.output_chars)
 
     @server.tool(
         title="Clear a search index",

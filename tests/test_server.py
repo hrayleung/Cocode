@@ -161,6 +161,15 @@ async def test_helpful_errors(client, embedder, repo, tmp_path):
     assert failed and "the fake provider is down" in text
 
 
+@with_client
+async def test_an_answer_without_the_embedding_service_says_so(client, embedder, repo):
+    await ask(client, "total price", repo)
+    embedder.offline = True
+    failed, text = await ask(client, "total price", repo)
+    assert not failed and "def total_price" in text
+    assert "\nNote: The fake provider is offline." in text
+
+
 async def test_recovers_once_postgres_is_back(settings, embedder, repo):
     engine = Engine(
         Settings(database_url="postgresql://localhost:1/cocode", home=settings.home), embedder
