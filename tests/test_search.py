@@ -1,0 +1,130 @@
+"""Finding code by words and by meaning."""
+
+import json
+
+import httpx2
+import pytest
+
+from cocode_mcp.rerank import Reranker
+from cocode_mcp.search import Searcher
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "service"
+    files = {
+        "app/callbacks.py": '''from app.state import store
+
+
+class CallbackHandler:
+    """Receives provider callbacks."""
+
+    def update_state(self, event):
+        store.write(event.status)
+
+
+def unrelated():
+    return "nothing"
+''',
+        "app/state.py": "def write(status):\n    ''' Persist the state of a callback. '''\n\n\nstore = None\n",
+        "app/noise.py": "\n".join(f"def show_{n}(value):\n    return value\n" for n in range(40)),
+        "tests/test_callbacks.py": "from app.callbacks import CallbackHandler\n\n\ndef test_callback_handler_updates_state():\n    CallbackHandler().update_state(None)\n",
+        "docs/callbacks.md": "# Callback handler\n\nHow the callback handler updates state.\n",
+        "app/httpClient.ts": "export class HTTPClient {\n  getUserById(id: string) { return fetch(id); }\n}\n",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    return root
+
+
+@pytest.fixture
+async def ask(settings, pool, embedder, indexer, project):
+    status = await indexer.refresh(project)
+    searcher = Searcher(settings, pool, embedder)
+
+    async def ask(question, **options):
+        return await searcher.search(status, question, **options)
+
+    return ask
+
+
+async def test_content_words_decide(ask):
+    """0.1 dropped 'callback', 'handler', 'update' and 'state', and searched for '%how%'."""
+    files = await ask("how does the callback handler update state")
+    assert files[0].path == "app/callbacks.py"
+    assert files[0].hits[0].symbol == "CallbackHandler.update_state"
+    assert "app/noise.py" not in [file.path for file in files[:3]]
+
+
+@pytest.mark.parametrize("question", ["get user by id", "getUserById", "http client", "user_by_id"])
+async def test_identifiers_are_found_in_parts_or_whole(ask, question):
+    files = await ask(question)
+    assert files[0].path == "app/httpClient.ts"
+
+
+async def test_tests_and_docs_rank_lower_unless_asked_for(ask):
+    order = [file.path for file in await ask("callback handler state")]
+    assert order[0] == "app/callbacks.py"
+    assert order.index("tests/test_callbacks.py") > order.index("docs/callbacks.md")
+    asked = [file.path for file in await ask("which test covers the callback handler state")]
+    assert asked[0] == "tests/test_callbacks.py"
+    flagged = [
+        file.path for file in await ask("callback handler updates state", include_tests=True)
+    ]
+    assert flagged.index("tests/test_callbacks.py") < 2
+
+
+async def test_extra_identifiers_help(ask):
+    files = await ask("where is it stored", identifiers=["HTTPClient"])
+    assert "app/httpClient.ts" in [file.path for file in files[:2]]
+
+
+async def test_limit_and_neighbours(ask):
+    (only,) = await ask("callback handler update state", limit=1)
+    assert only.imports == ["app/state.py"] and only.used_by == []
+    (tested,) = await ask("callback handler update state", limit=1, include_tests=True)
+    assert "tests/test_callbacks.py" in [tested.path, *tested.used_by]
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["the of and", "???", "'; DROP TABLE x; --", "c:\\temp\\x 'quoted' & | ! ( )", "日本語"],
+)
+async def test_odd_questions_do_not_fail(ask, question):
+    assert len(await ask(question)) <= 8
+
+
+async def test_new_files_appear_in_the_graph(settings, pool, embedder, indexer, project):
+    searcher = Searcher(settings, pool, embedder)
+    await searcher.search(await indexer.refresh(project), "callback")
+    (project / "app" / "extra.py").write_text(
+        "from app.callbacks import CallbackHandler\nVALUE = CallbackHandler()\n"
+    )
+    files = await searcher.search(await indexer.refresh(project), "callback handler", limit=1)
+    assert files[0].used_by == ["app/extra.py"]
+
+
+async def test_reranker_order_and_outage(settings, pool, embedder, indexer, project):
+    status = await indexer.refresh(project)
+    down = False
+
+    def handler(request):
+        if down:
+            return httpx2.Response(500)
+        documents = json.loads(request.content)["documents"]
+        return httpx2.Response(
+            200,
+            json={
+                "results": [
+                    {"index": i, "relevance_score": 0.9 if "Persist" in text else 0.1}
+                    for i, text in enumerate(documents)
+                ]
+            },
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    searcher = Searcher(settings, pool, embedder, Reranker("key", "rerank", client))
+    assert (await searcher.search(status, "callback handler"))[0].path == "app/state.py"
+    down = True
+    assert (await searcher.search(status, "callback handler"))[0].path == "app/callbacks.py"

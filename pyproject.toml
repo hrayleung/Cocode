@@ -79,5 +79,5 @@ src = ["src", "evals"]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "C4", "PIE", "RET"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E501"]  # code samples read better on one line
+"tests/*" = ["E501", "SIM905"]  # code samples and file lists read better compact
 "evals/*" = ["E501"]
