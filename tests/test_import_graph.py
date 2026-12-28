@@ -81,3 +81,21 @@ def test_neighbours_put_results_first_and_hubs_last():
     found, users = graph.neighbours("app/main.py", {"app/db.py"}, limit=3, tests=False)
     assert found == ["app/db.py", "app/billing.py", "app/config.py"] and users == []
     assert graph.neighbours("app/main.py", (), limit=3, tests=True)[1] == ["tests/test_main.py"]
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "expected"),
+    [
+        ("web/app/page.tsx", "@/lib/", "web/lib/index.ts"),
+        ("web/app/page.tsx", "../lib/", "web/lib/index.ts"),
+        ("src/a/one.py", ".", "src/a/__init__.py"),
+        ("src/a/one.py", "...src.b", "src/b/__init__.py"),
+        ("src/a/one.py", "....src.b", None),  # above the project
+        ("setup.py", ".src.a.two", "src/a/two.py"),
+        ("setup.py", "src", None),  # a folder, but not a package
+        ("src/util.rs", "super::super::super::util", "util.rs"),
+    ],
+)
+def test_unusual_ways_to_name_a_file(source, name, expected):
+    files = {**dict.fromkeys([*FILES, "util.rs"], ()), source: [name]}
+    assert ImportGraph(files).imports[source] == ({expected} if expected else set())

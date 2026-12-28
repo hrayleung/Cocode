@@ -123,13 +123,15 @@ class Searcher:
     ) -> Answer:
         """Find up to `limit` files. Without the embedding service, only by words."""
         words = " ".join([question, *identifiers]).replace("\0", " ")  # PostgreSQL rejects it
-        by_meaning, by_words = await asyncio.gather(
-            self._by_meaning(status, question, vector),
+        by_meaning, by_words, graph = await asyncio.gather(
+            self._by_meaning(status, question, vector),  # waits for the embedding service
             self._by_words(status, words),
+            self._graph(status),
             return_exceptions=True,
         )
-        if isinstance(by_words, BaseException):
-            raise by_words
+        for result in (by_words, graph):
+            if isinstance(result, BaseException):
+                raise result
         note = ""
         if isinstance(by_meaning, CocodeError):
             note = f"{by_meaning} Until then, results only match words, not meaning."
@@ -153,7 +155,11 @@ class Searcher:
             hits = await self._rerank(self._reranker, question, hits, about)
 
         files = _best_files(hits, limit)
-        await self._add_neighbours(status, files, tests="test" in about)
+        shown = {file.path for file in files}
+        for file in files:
+            file.imports, file.used_by = graph.neighbours(
+                file.path, shown, limit=4, tests="test" in about
+            )
         return Answer(files, note)
 
     async def _by_meaning(
@@ -205,19 +211,12 @@ class Searcher:
             head[index] = replace(hit, score=hit.score + self._weight(hit, about) * _vote(rank))
         return sorted(head + hits[_RERANKED:], key=_best_first)
 
-    async def _add_neighbours(
-        self, status: IndexStatus, files: list[FileResult], *, tests: bool
-    ) -> None:
-        graph = await self._graph(status)
-        shown = {file.path for file in files}
-        for file in files:
-            file.imports, file.used_by = graph.neighbours(file.path, shown, limit=4, tests=tests)
-
     async def _graph(self, status: IndexStatus) -> ImportGraph:
         revision, graph = self._graphs.get(status.schema, (-1, None))
         if graph is None or revision != status.revision or not status.revision:
             rows = await self._pool.fetch(f'SELECT path, imports FROM "{status.schema}".files')
-            graph = ImportGraph({row["path"]: row["imports"] for row in rows}, _go_module(status))
+            names = {row["path"]: row["imports"] for row in rows}
+            graph = await asyncio.to_thread(lambda: ImportGraph(names, _go_module(status)))
             self._graphs[status.schema] = (status.revision, graph)
         return graph
 

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from functools import lru_cache
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import CocodeError
@@ -126,7 +126,7 @@ def categorize_file(filename: str) -> str:
 
 def get_language_from_file(filename: str) -> str | None:
     """Return the tree-sitter language for a file, or None when it is not parsed."""
-    return AST_LANGUAGES.get(PurePath(filename).suffix.lower())
+    return AST_LANGUAGES.get(os.path.splitext(filename)[1].lower())
 
 
 def list_files(root: Path, max_bytes: int) -> dict[str, Stamp]:

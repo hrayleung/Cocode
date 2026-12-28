@@ -1,4 +1,8 @@
-"""Which files import which, worked out from the raw import names stored in the index."""
+"""Which files import which, worked out from the raw import names stored in the index.
+
+This runs after every edit, for all files of the project at once. So paths are plain strings here:
+pathlib would take most of a second for 3,000 files.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +10,7 @@ import math
 import posixpath
 import sys
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
-from pathlib import PurePosixPath
+from collections.abc import Collection, Iterator, Mapping, Sequence
 
 from .files import categorize_file, get_language_from_file
 
@@ -23,8 +26,7 @@ class ImportGraph:
         self.imports: dict[str, set[str]] = {}
         self.used_by: dict[str, set[str]] = defaultdict(set)
         for source, names in imports.items():
-            targets = {target for name in names for target in resolver.resolve(source, name)}
-            targets.discard(source)
+            targets = resolver.targets(source, names) - {source}
             self.imports[source] = targets
             for target in targets:
                 self.used_by[target].add(source)
@@ -45,62 +47,77 @@ class ImportGraph:
 
 
 class _Resolver:
-    """Finds the file an import refers to. Imports from outside the repository find nothing."""
+    """Finds the files that imports refer to. Those from outside the repository find nothing."""
 
     def __init__(self, paths: Collection[str], go_module: str) -> None:
         self._paths = set(paths)
         self._go_module = go_module
         self._by_name: dict[str, list[str]] = defaultdict(list)
         self._go_folders: dict[str, list[str]] = defaultdict(list)
+        # Name of a Python module or package -> folders that have one of that name
+        self._homes: dict[str, set[str]] = defaultdict(set)
         for path in sorted(self._paths):
-            self._by_name[posixpath.basename(path)].append(path)
+            folder, name = posixpath.split(path)
+            self._by_name[name].append(path)
             if path.endswith(".go") and not path.endswith("_test.go"):
-                self._go_folders[posixpath.dirname(path)].append(path)
+                self._go_folders[folder].append(path)
+            elif path.endswith((".py", ".pyi")):
+                self._homes[name.partition(".")[0]].add(folder)
+                for up in _with_parents(folder):
+                    self._homes[posixpath.basename(up)].add(posixpath.dirname(up))
+        self._known: dict[tuple[str | None, str, str], list[str]] = {}
 
-    def resolve(self, source: str, name: str) -> list[str]:
-        match get_language_from_file(source):
+    def targets(self, source: str, names: Sequence[str]) -> set[str]:
+        match language := get_language_from_file(source):
             case "python":
-                return self._python(source, name)
+                find, place = self._python, posixpath.dirname(source)
             case "javascript" | "typescript" | "tsx":
-                return self._javascript(source, name)
+                find, place = self._javascript, posixpath.dirname(source)
             case "rust":
-                return self._rust(source, name)
+                find, place = self._rust, source
             case "go":
-                return self._go(name)
+                find, place = self._go, ""  # means the same everywhere
             case "c" | "cpp":
-                return self._c(source, name)
-        return []
+                find, place = self._c, source
+            case _:
+                return set()
+        found: set[str] = set()
+        for name in names:
+            key = (language, place, name)
+            if key not in self._known:  # files of one folder mostly import the same things
+                self._known[key] = find(place, name)
+            found.update(self._known[key])
+        return found
 
     def _first(self, *candidates: str) -> list[str]:
         return next(([path] for path in candidates if path in self._paths), [])
 
-    def _python(self, source: str, name: str) -> list[str]:
+    def _python(self, folder: str, name: str) -> list[str]:
         module = name.lstrip(".")
         dots = len(name) - len(module)
-        folder = PurePosixPath(source).parent
         if dots:
-            bases = [folder.joinpath(*[".."] * (dots - 1))]
-        elif module.partition(".")[0] in sys.stdlib_module_names:
-            return []
-        else:  # any folder above may be the root that packages are imported from
-            bases = [base for up in (folder, *folder.parents) for base in (up, up / "src")]
+            bases = [posixpath.normpath(posixpath.join(folder, *[".."] * (dots - 1)))]
+        else:
+            top = module.partition(".")[0]
+            if top in sys.stdlib_module_names:
+                return []
+            # Any folder above may be the root that packages are imported from
+            homes = self._homes.get(top, ())
+            both = (b for up in _with_parents(folder, root=True) for b in (up, _join(up, "src")))
+            bases = [base for base in both if base in homes]
         for base in bases:
-            stem = posixpath.normpath(
-                base.joinpath(*module.split(".") if module else ()).as_posix()
-            )
-            stem = "" if stem == "." else stem
-            package = posixpath.join(stem, "__init__.py")
-            if found := self._first(f"{stem}.py", package, f"{stem}.pyi"):
+            stem = _join("" if base == "." else base, module.replace(".", "/"))
+            if found := self._first(f"{stem}.py", _join(stem, "__init__.py"), f"{stem}.pyi"):
                 return found
         return []
 
-    def _javascript(self, source: str, name: str) -> list[str]:
-        folder = PurePosixPath(source).parent
+    def _javascript(self, folder: str, name: str) -> list[str]:
         if name.startswith("."):
-            bases = [posixpath.normpath((folder / name).as_posix())]
+            bases = [posixpath.normpath(posixpath.join(folder, name))]
         elif name.startswith(("@/", "~/")):  # the usual alias for the project's source folder
-            ups = (folder, *folder.parents)
-            bases = [(base / name[2:]).as_posix() for up in ups for base in (up / "src", up)]
+            ups = _with_parents(folder, root=True)
+            both = (base for up in ups for base in (_join(up, "src"), up))
+            bases = [posixpath.normpath(_join(base, name[2:])) for base in both]
         else:
             return []
         for base in bases:
@@ -114,32 +131,28 @@ class _Resolver:
         return []
 
     def _rust(self, source: str, name: str) -> list[str]:
-        file = PurePosixPath(source)
-        # Submodules of a/b.rs live in a/b/, those of a/mod.rs in a/
-        inside = (
-            file.parent if file.name in {"lib.rs", "main.rs", "mod.rs"} else file.with_suffix("")
-        )
+        folder, file = posixpath.split(source)
         parts = name.split("::")
         if parts[0] == "crate":
-            base = next(
-                (up for up in file.parents if self._is_crate_root(up)), PurePosixPath("src")
-            )
+            ups = _with_parents(folder, root=True)
+            base = next((up for up in ups if self._is_crate_root(up)), "src")
             parts = parts[1:]
         else:
-            base = inside
+            # Submodules of a/b.rs live in a/b/, those of a/mod.rs in a/
+            base = folder if file in {"lib.rs", "main.rs", "mod.rs"} else source[: -len(".rs")]
             while parts and parts[0] in {"self", "super"}:
-                base = base.parent if parts[0] == "super" else base
+                base = posixpath.dirname(base) if parts[0] == "super" else base
                 parts = parts[1:]
         for length in range(len(parts), 0, -1):  # the last parts may be items inside a module
-            stem = base.joinpath(*parts[:length]).as_posix()
+            stem = _join(base, "/".join(parts[:length]))
             if found := self._first(f"{stem}.rs", f"{stem}/mod.rs"):
                 return found
         return []
 
-    def _is_crate_root(self, folder: PurePosixPath) -> bool:
-        return any((folder / name).as_posix() in self._paths for name in ("lib.rs", "main.rs"))
+    def _is_crate_root(self, folder: str) -> bool:
+        return any(_join(folder, name) in self._paths for name in ("lib.rs", "main.rs"))
 
-    def _go(self, name: str) -> list[str]:
+    def _go(self, _place: str, name: str) -> list[str]:
         if self._go_module and f"{name}/".startswith(f"{self._go_module}/"):
             folder = name[len(self._go_module) :].strip("/")
             return self._go_folders.get(folder, [])[:_MAX_PACKAGE_FILES]
@@ -161,3 +174,16 @@ class _Resolver:
         ]
         nearest = sorted(matches, key=lambda p: -len(posixpath.commonprefix([p, source])))
         return nearest[:1]
+
+
+def _join(folder: str, rest: str) -> str:
+    return f"{folder}/{rest}" if folder and rest else folder or rest
+
+
+def _with_parents(folder: str, *, root: bool = False) -> Iterator[str]:
+    """a/b/c, a/b, a, and with root also the project itself."""
+    while folder:
+        yield folder
+        folder = posixpath.dirname(folder)
+    if root:
+        yield ""
