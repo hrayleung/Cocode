@@ -104,10 +104,11 @@ async def test_limit_and_neighbours(ask):
         "c:\\temp\\x 'quoted' & | ! ( )",
         "日本語",
         "nul\0byte",
+        "half of an emoji \ud83d",  # agents cut them in two at times
     ],
 )
 async def test_odd_questions_do_not_fail(ask, question):
-    assert len(await ask(question)) <= 8
+    assert len(await ask(question, identifiers=[question])) <= 8
 
 
 async def test_new_files_appear_in_the_graph(settings, pool, embedder, indexer, project):

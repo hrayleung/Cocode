@@ -43,6 +43,8 @@ INDEX_VERSION = 2  # raise it when the tables below change
 
 # Seconds to wait for another session. It usually only looks for changes, or indexes a few edits
 _LOCK_PATIENCE = 3.0
+_LOCK_ROUND = 30.0  # those who wait for a first index ask again this often
+_COUNTING = 5.0  # seconds, for a small query while an agent is waiting
 
 Report = Callable[[str], Awaitable[None]]
 
@@ -256,16 +258,23 @@ class Indexer:
             # It says nothing for minutes while an index is built, and must not be dropped for that
             await connection.execute(
                 "SET idle_session_timeout = 0; SET tcp_keepalives_idle = 60; "
-                f"SET lock_timeout = {round((wait or 0) * 1000)}"
+                f"SET lock_timeout = {round((wait or _LOCK_ROUND) * 1000)}"
             )
-            try:
-                await connection.execute("SELECT pg_advisory_lock($1)", key)
-                held = True
-            except asyncpg.LockNotAvailableError:
-                held = False
+            held = False
+            while not held:
+                try:
+                    # The answer comes in time, unless the network is down
+                    await connection.execute(
+                        "SELECT pg_advisory_lock($1)", key, timeout=_LOCK_ROUND * 2
+                    )
+                    held = True
+                except asyncpg.LockNotAvailableError:
+                    if wait is not None:
+                        break
             yield held
         finally:
-            await connection.close()
+            with contextlib.suppress(TimeoutError):
+                await connection.close(timeout=5)
 
     async def _prepare(self, project: _Project) -> None:
         """Start over if CocoIndex's records do not match the database."""
@@ -335,7 +344,7 @@ class Indexer:
             """,
             project.schema,
             same,
-            None if run.failures else listing,  # so that those files are tried again
+            listing if run.complete else None,  # so that the rest is tried again
         )
         status = await self._stored(project)
         assert status
@@ -370,7 +379,16 @@ class Indexer:
         note += "Ask again in a minute."
         try:
             files, chunks = await self._pool.fetchrow(
-                f'SELECT count(*), coalesce(sum(pieces), 0) FROM "{project.schema}".files'
+                f"""
+                SELECT count(*), coalesce(sum(pieces), 0) FROM "{project.schema}".files
+                -- Another session may be at work with a model whose vectors mean nothing to us
+                WHERE EXISTS (
+                    SELECT FROM cocode.indexes WHERE schema_name = $1 AND fingerprint = $2
+                )
+                """,
+                project.schema,
+                self._fingerprint,
+                timeout=_COUNTING,  # it may be the database that takes so long
             )
         except asyncpg.UndefinedTableError:  # it has only just begun
             files, chunks = 0, 0

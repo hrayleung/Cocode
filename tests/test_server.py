@@ -3,9 +3,12 @@
 import asyncio
 import functools
 import inspect
+import json
 import os
 import re
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import asyncpg
@@ -16,6 +19,7 @@ from cocode_mcp.engine import Engine, render
 from cocode_mcp.indexing import IndexStatus
 from cocode_mcp.search import FileResult, Hit
 
+from .silence import Network
 from .wire import connected
 
 
@@ -233,6 +237,25 @@ async def test_every_error_names_its_cause(client, repo, monkeypatch):
     assert (await ask(client, "price", repo))[0] is False
 
 
+async def test_a_database_that_falls_silent(settings, embedder, repo, monkeypatch):
+    """As when the way to a database on another computer is cut. No call may wait forever."""
+    monkeypatch.setattr("cocode_mcp.db._PATIENCE", 1.0)
+    monkeypatch.setattr("cocode_mcp.indexing._COUNTING", 0.5)
+    monkeypatch.setattr("cocode_mcp.indexing._LOCK_ROUND", 0.5)
+    network = Network(settings.database_url)
+    async with network() as url:
+        engine = Engine(replace(settings, database_url=url), embedder)
+        async with Client(connected(engine)) as client:
+            assert (await ask(client, "price", repo))[0] is False
+            network.silence()
+            failed, text = await asyncio.wait_for(ask(client, "price", repo), timeout=10)
+            assert failed and "PostgreSQL does not answer" in text
+            network.recover()
+            (repo / "new.py").write_text("def added():\n    return 1\n")
+            failed, text = await asyncio.wait_for(ask(client, "added", repo), timeout=20)
+            assert not failed and "def added()" in text
+
+
 async def test_closing_never_fails(settings, embedder, repo, monkeypatch):
     """The process is about to end or to start over. Neither may be prevented."""
     monkeypatch.setattr("cocode_mcp.engine._CLOSING", 0.2)
@@ -269,6 +292,29 @@ async def test_recovers_once_postgres_is_back(settings, embedder, repo):
         engine._settings = settings
         failed, _ = await ask(client, "price", repo)
         assert not failed
+
+
+async def test_leaving_in_the_middle_of_an_update(settings, repo):
+    """CocoIndex's threads would keep the process alive for 5 s, and could even crash it."""
+    for number in range(300):
+        (repo / f"m{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
+    call = {"name": "codebase_retrieval_full", "arguments": {"query": "x", "path": str(repo)}}
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+    for attempt in range(6):
+        process = await asyncio.create_subprocess_exec(
+            *(sys.executable, Path(__file__).with_name("busy_server.py")),
+            *(settings.database_url, settings.home, "0.2"),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        process.stdin.write(json.dumps(message).encode() + b"\n")
+        await process.stdin.drain()
+        await asyncio.sleep(0.35 + attempt / 20)
+        left = time.monotonic()
+        process.stdin.close()
+        await asyncio.wait_for(process.communicate(), timeout=10)
+        assert process.returncode == 0 and time.monotonic() - left < 2
 
 
 async def test_the_installed_command_over_stdio(tmp_path):

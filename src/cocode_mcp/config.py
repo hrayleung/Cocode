@@ -15,15 +15,16 @@ class CocodeError(Exception):
     """A failure whose message tells the user what to fix. Shown to the agent as is."""
 
 
-# What .env files set, and where. It never goes into the environment, because that is passed on to
-# every program that is started, and API keys are none of their business
-_from_files: dict[str, tuple[str, Path]] = {}
+# What .env files set, and where, the most important file first. It never goes into the
+# environment, because that is passed on to every program that is started, and API keys are none of
+# their business
+_from_files: dict[str, list[tuple[str, Path]]] = {}
 
 
 def _get(name: str) -> str:
     """A setting. The environment wins over .env files, even with an empty value."""
-    in_file, _ = _from_files.get(name, ("", None))
-    return os.environ.get(name, in_file).strip()
+    in_files = _from_files.get(name)
+    return os.environ.get(name, in_files[0][0] if in_files else "").strip()
 
 
 def _number(name: str, default: float) -> float:
@@ -58,15 +59,17 @@ def api_key(*names: str) -> str:
 
 
 def overruled_key(*names: str) -> str:
-    """For errors about a key: a warning if it is not the one that somebody just put in a file."""
+    """For errors about a key: tells if there is another one, that somebody may have just set."""
+    places = []
     for name in names:
-        in_file, file = _from_files.get(name, ("", None))
-        if in_file and os.environ.get(name, in_file) != in_file:
-            return (
-                f" The {name} in {file} is not used, because the environment, such as a shell "
-                "profile, has a different one."
-            )
-    return ""
+        if name in os.environ:
+            value = os.environ[name].strip()
+            places.append((value, f"{name} from the environment, such as a shell profile,"))
+        places += [(value, f"{name} from {file}") for value, file in _from_files.get(name, ())]
+    key = next(filter(None, map(_get, names)), "")
+    used = next((place for value, place in places if value == key), "")
+    other = next((place for value, place in places if value not in {key, ""}), "")
+    return f" {used} wins over {other}." if used and other else ""
 
 
 @dataclass(frozen=True)
@@ -102,8 +105,8 @@ class Settings:
         _from_files.clear()
         for file in files:
             for name, value in dotenv_values(file).items():
-                if value:
-                    _from_files.setdefault(name, (value, file))
+                if value and value.strip():
+                    _from_files.setdefault(name, []).append((value.strip(), file))
         return cls(
             database_url=_get("COCOINDEX_DATABASE_URL") or cls.database_url,
             home=home,

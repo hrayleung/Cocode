@@ -150,11 +150,7 @@ def _explained() -> Iterator[None]:
         yield
     except CocodeError as error:
         raise ToolError(str(error)) from error
-    except (
-        asyncpg.UndefinedTableError,
-        asyncpg.UndefinedColumnError,
-        asyncpg.InvalidSchemaNameError,
-    ) as error:
+    except (asyncpg.UndefinedTableError, asyncpg.InvalidSchemaNameError) as error:
         raise ToolError(
             "The index was removed or is being rebuilt. Ask again in a moment."
         ) from error
@@ -164,6 +160,8 @@ def _explained() -> Iterator[None]:
         asyncpg.InterfaceError,
     ) as error:
         raise ToolError(f"The connection to PostgreSQL was lost ({error}). Ask again.") from error
+    except TimeoutError as error:
+        raise ToolError("PostgreSQL does not answer. Is it still reachable? Ask again.") from error
     except (asyncpg.PostgresError, OSError) as error:
         logger.exception("The database or a file could not be used")
         raise ToolError(f"{type(error).__name__}: {error}") from error

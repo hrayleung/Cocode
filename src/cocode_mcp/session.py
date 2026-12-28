@@ -13,6 +13,8 @@ from typing import Any
 from .engine import Engine, ToolError
 from .server import TOOLS, Wire, meta, receive, success
 
+logger = logging.getLogger(__name__)
+
 # Seconds without a message after which the memory is given back. Loading everything again takes
 # 0.2 s. On Windows, a process cannot replace itself
 REST_AFTER = None if sys.platform == "win32" else 300
@@ -59,6 +61,9 @@ async def work(wire: Wire, engine: Engine, request: dict | None = None) -> bool:
             text, failed = await engine.run(params["name"], arguments, report), False
         except ToolError as error:
             text, failed = str(error), True
+        except Exception as error:  # a call must never remain without an answer
+            logger.exception("Unexpected error")
+            text, failed = f"Cocode has a bug here. {type(error).__name__}: {error}", True
         content = [{"type": "text", "text": text}]
         await send(success(request, content=content, isError=failed))
 
@@ -118,7 +123,7 @@ def check(tool: str, given: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and kind != "string":  # models send "8" or '["a", "b"]' at times
             try:
                 value = json.loads(value)
-            except ValueError:
+            except (ValueError, RecursionError):
                 value = [value] if kind == "array" else value
         if kind == "integer" and isinstance(value, float) and value.is_integer():
             value = int(value)

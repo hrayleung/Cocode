@@ -30,12 +30,16 @@ from .config import CocodeError
 from .embeddings import Embedder, LastingError, VectorCache
 from .files import LANGUAGES, Stamp, categorize_file
 
-# CocoIndex waits forever if its own limit on parallel work is below the number of groups, so the
-# work is limited here instead
 _GROUPS = 64
-_FILES_AT_ONCE = 128  # held in memory, most of them waiting for their vectors
-_FILES_PER_WRITE = 32
+# Held in memory, most of them waiting for their vectors. CocoIndex can limit this as well, but then
+# it takes three times as long to get through the files
+_FILES_AT_ONCE = 128
+_FILES_PER_BATCH = 32
+_GATHERING = 0.02  # seconds to wait for another file before a batch is sent
 _WRITERS = 4  # of the 8 connections. Questions need some too
+
+# A file that was listed, and is gone when it is read
+_GONE = (FileNotFoundError, NotADirectoryError, IsADirectoryError)
 
 # Parsing would hold up other questions for seconds if a file is large. tree-sitter lets go of
 # Python while it parses, so a second thread helps a little
@@ -54,11 +58,18 @@ class Run:
     max_chars: int
     done: int = 0  # files that are ready to be written
     changed: bool = False  # whether anything was written
-    failures: list[BaseException] = field(default_factory=list)
+    complete: bool = True  # whether the index now has everything that was listed
+    failures: list[BaseException] = field(default_factory=list)  # that somebody should know of
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_FILES_AT_ONCE))
+    batches: _Batches = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.batches = _Batches(self.vectors)
 
     def failed(self, error: BaseException, _context: coco.ExceptionContext) -> None:
-        self.failures.append(error)
+        self.complete = False
+        if not isinstance(error, _GONE):  # it was just deleted, or will be back in a moment
+            self.failures.append(error)
 
 
 RUN = coco.ContextKey[Run]("cocode/run")
@@ -117,7 +128,7 @@ async def _index_file(file: tuple[str, Stamp]) -> None:
             run.embedder.document(title, piece.content)
             for title, piece in zip(titles, pieces, strict=True)
         ]
-        keys = await _embed(texts, run.vectors) if texts else []
+        keys = await run.batches.keys(texts) if texts else []
         coco.declare_target_state(_FILES.target_state(path, _entry(path, pieces, keys, imports)))
         run.done += 1
 
@@ -128,11 +139,8 @@ def _load(file: Path, path: str, max_chars: int) -> tuple[list[Chunk], list[str]
 
 
 def _read(file: Path) -> str | None:
-    """The text of a file, or None if there is none. Any other error is worth another try."""
-    try:
-        data = file.read_bytes()
-    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):  # changed a moment ago
-        return None
+    """The text of a file, or None if it has none. CocoIndex remembers that, but not an error."""
+    data = file.read_bytes()
     wide = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     text = data.decode("utf-16" if wide else "utf-8-sig", errors="replace")
     if "\0" in text:  # binary data behind a source extension, such as .ts video
@@ -140,17 +148,55 @@ def _read(file: Path) -> str | None:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-@coco.fn.as_async(batching=True, max_batch_size=32, max_in_flight=4)
-async def _embed(files: list[list[str]], vectors: VectorCache) -> list[list[bytes]]:
-    """Get vectors for the texts of each file. Returns their keys in the cache."""
-    try:
-        keys = iter(await vectors.ensure([text for texts in files for text in texts]))
-    except LastingError:
-        raise
-    except CocodeError as error:
-        # One text is the problem. Halve the batch until only its own file fails
-        raise coco.RetryWithSmallerBatch() from error
-    return [list(islice(keys, len(texts))) for texts in files]
+class _Batches:
+    """Gets the vectors of files that are read at about the same time together.
+
+    CocoIndex can do that as well. But it sends the first file alone, and the others when that is
+    answered. After an edit in a few files, everybody would wait for the service twice.
+    """
+
+    def __init__(self, vectors: VectorCache) -> None:
+        self._vectors = vectors
+        self._waiting: list[tuple[list[str], asyncio.Future[list[bytes]]]] = []
+        self._timer: asyncio.TimerHandle | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    async def keys(self, texts: list[str]) -> list[bytes]:
+        """Make sure that the texts of a file have vectors. Returns their keys in the cache."""
+        loop = asyncio.get_running_loop()
+        answer: asyncio.Future[list[bytes]] = loop.create_future()
+        self._waiting.append((texts, answer))
+        if self._timer:
+            self._timer.cancel()
+        if len(self._waiting) < _FILES_PER_BATCH:
+            self._timer = loop.call_later(_GATHERING, self._send)
+        else:
+            self._send()
+        return await answer
+
+    def _send(self) -> None:
+        batch, self._waiting, self._timer = self._waiting, [], None
+        task = asyncio.create_task(self._fetch(batch))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _fetch(self, batch: list[tuple[list[str], asyncio.Future[list[bytes]]]]) -> None:
+        try:
+            keys = iter(await self._vectors.ensure([text for texts, _ in batch for text in texts]))
+        except Exception as error:
+            one_text = isinstance(error, CocodeError) and not isinstance(error, LastingError)
+            if one_text and len(batch) > 1:  # halve the batch until only its own file fails
+                half = len(batch) // 2
+                await asyncio.gather(self._fetch(batch[:half]), self._fetch(batch[half:]))
+                return
+            for _, answer in batch:
+                if not answer.done():  # it is, if nobody waits for it any more
+                    answer.set_exception(error)
+            return
+        for texts, answer in batch:
+            found = list(islice(keys, len(texts)))
+            if not answer.done():
+                answer.set_result(found)
 
 
 # --- From entries to PostgreSQL ---------------------------------------------------------------
@@ -245,11 +291,12 @@ async def _write(
         async with writers:
             await _replace(run, part)
 
-    parts = [changes[i : i + _FILES_PER_WRITE] for i in range(0, len(changes), _FILES_PER_WRITE)]
+    parts = [changes[i : i + _FILES_PER_BATCH] for i in range(0, len(changes), _FILES_PER_BATCH)]
     # Let all of them finish. If one fails, CocoIndex tries the files again in smaller groups, and
     # must not meet a transaction that is still at work
     results = await asyncio.gather(*map(replace, parts), return_exceptions=True)
     if error := next((r for r in results if isinstance(r, BaseException)), None):
+        run.complete = False  # CocoIndex tells nobody if this was a deletion
         raise error
 
 

@@ -92,7 +92,7 @@ class Answer:
 
 def embed(embedder: Embedder, question: str) -> asyncio.Future[bytes]:
     """Begin to embed a question."""
-    vector = asyncio.ensure_future(embedder.query(question.replace("\0", " ")))
+    vector = asyncio.ensure_future(embedder.query(_clean(question)))
     vector.add_done_callback(lambda v: v.cancelled() or v.exception())  # nobody may ask for it
     return vector
 
@@ -122,7 +122,7 @@ class Searcher:
         include_tests: bool = False,
     ) -> Answer:
         """Find up to `limit` files. Without the embedding service, only by words."""
-        words = " ".join([question, *identifiers]).replace("\0", " ")  # PostgreSQL rejects it
+        words = _clean(" ".join([question, *identifiers]))
         by_meaning, by_words, graph = await asyncio.gather(
             self._by_meaning(status, question, vector),  # waits for the embedding service
             self._by_words(status, words),
@@ -219,6 +219,11 @@ class Searcher:
             graph = await asyncio.to_thread(lambda: ImportGraph(names, _go_module(status)))
             self._graphs[status.schema] = (status.revision, graph)
         return graph
+
+
+def _clean(text: str) -> str:
+    """Without what neither PostgreSQL nor a request can hold: zero bytes, and halves of emoji."""
+    return text.replace("\0", " ").encode(errors="replace").decode()
 
 
 def _vote(rank: int) -> float:

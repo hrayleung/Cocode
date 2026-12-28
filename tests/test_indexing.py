@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import asyncpg
 import httpx2
 import pytest
 
@@ -66,6 +67,16 @@ async def test_editing_one_function_sends_only_that_function(indexer, pool, embe
     second = await indexer.refresh(repo)
     assert len(embedder.sent) == 1 and "0.9" in embedder.sent[0]
     assert second.revision > first.revision
+
+
+async def test_a_few_edits_need_one_request(indexer, embedder, repo):
+    """Every further one would make the agent wait for the service once more."""
+    await indexer.refresh(repo)
+    embedder.requests = 0
+    for number in range(20):
+        (repo / f"new{number}.py").write_text(f"def added_{number}():\n    return {number}\n")
+    assert (await indexer.refresh(repo)).files == 23
+    assert embedder.requests == 1
 
 
 async def test_moving_code_updates_lines_without_sending_anything(indexer, pool, embedder, repo):
@@ -219,6 +230,36 @@ async def test_a_file_that_could_not_be_read_is_tried_again(indexer, pool, repo,
     assert (status.files, status.note) == (3, "")
 
 
+async def test_files_that_were_away_for_a_moment(indexer, embedder, repo, tmp_path):
+    """A folder is renamed and back, or a network drive drops out. Its files look untouched."""
+    for number in range(400):
+        (repo / "app" / f"m{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
+    embedder.delay = 0.2
+    update = asyncio.create_task(indexer.refresh(repo))
+    await asyncio.sleep(0.25)
+    (repo / "app").rename(tmp_path / "away")
+    status = await update
+    assert 0 < status.files < 403 and status.note == ""  # deleted files are nothing to report
+    (tmp_path / "away").rename(repo / "app")
+    assert (await indexer.refresh(repo)).files == 403
+
+
+async def test_a_deletion_that_failed_is_tried_again(indexer, pool, repo, monkeypatch):
+    """CocoIndex only logs it when the last file of a group cannot be removed."""
+    await indexer.refresh(repo)
+    (repo / "app" / "db.py").unlink()
+
+    async def fail(_run, _changes):
+        raise asyncpg.ConnectionDoesNotExistError("gone")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("cocode_mcp.pipeline._replace", fail)
+        await indexer.refresh(repo)
+    status = await indexer.refresh(repo)
+    assert status.files == 2
+    assert await paths(pool, status) == ["README.md", "app/billing.py"]
+
+
 async def test_total_failure_is_an_error(indexer, embedder, repo):
     embedder.break_on = " "
     with pytest.raises(CocodeError, match="the fake provider is down"):
@@ -238,6 +279,29 @@ async def test_a_slow_first_index_returns_early_and_carries_on(indexer, embedder
     assert "Still indexing" in status.note and reports
     status = await indexer.refresh(repo)
     assert status.note == "" and status.chunks
+
+
+async def test_vectors_of_another_model_are_not_searched(settings, indexer, pool, repo):
+    """A session with other settings rebuilds the index, and ours has to wait for that."""
+
+    class Slow(FakeEmbedder):
+        async def documents(self, texts):
+            self.delay = 1.5 if self.requests else 0  # the first files are there at once
+            return await super().documents(texts)
+
+    for number in range(40):
+        (repo / f"m{number}.py").write_text(f"def task_{number}():\n    return {number}\n")
+    ours = await indexer.refresh(repo)
+    other = Indexer(settings, pool, Slow("fake:2"))
+    rebuild = asyncio.create_task(other.refresh(repo))
+    while not (theirs := await other.refresh(repo, patience=0.05)).chunks:
+        assert not rebuild.done()
+    status = await indexer.refresh(repo, patience=0.05)
+    assert 0 < theirs.files < ours.files and "Still indexing" in theirs.note
+    assert (status.files, status.chunks) == (0, 0) and "Still indexing" in status.note
+    await rebuild
+    assert (await indexer.refresh(repo)).files == ours.files
+    await other.close()
 
 
 async def test_questions_during_a_first_index(settings, indexer, pool, embedder, repo):

@@ -19,6 +19,9 @@ from .config import CocodeError
 _SETUP_LOCK = 0x636F636F  # any fixed number: stops two sessions creating the tables at once
 _SETUP_VERSION = "1"  # raise when the statements below change. They run again on every database
 
+# Seconds. Over a network, a database can fall silent without closing its connections
+_PATIENCE = 60
+
 _SETUP = r"""
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE SCHEMA IF NOT EXISTS cocode;
@@ -79,7 +82,12 @@ def schema_name(root: Path, computer: str) -> str:
 async def connect(url: str) -> asyncpg.Pool:
     """Open a pool. Fails at once if the database cannot be used, and says how to fix that."""
     return await asyncpg.create_pool(
-        url, min_size=1, max_size=8, connect=open_connection, init=_prepare_connection
+        url,
+        min_size=1,
+        max_size=8,
+        command_timeout=_PATIENCE,
+        connect=open_connection,
+        init=_prepare_connection,
     )
 
 

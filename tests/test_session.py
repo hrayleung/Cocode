@@ -3,6 +3,8 @@
 import asyncio
 import inspect
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -134,6 +136,7 @@ def test_arguments_as_models_send_them():
         ({"query": "q", "top_k": True}, "top_k does not fit"),
         ({"query": "q", "top_k": "many"}, "top_k does not fit"),
         ({"query": "q", "identifiers": [1]}, "identifiers does not fit"),
+        ({"query": "q", "top_k": "[" * 100_000}, "top_k does not fit"),
         ({"query": "q", "include_tests": 1}, "include_tests does not fit"),
     ],
 )
@@ -161,7 +164,7 @@ class SlowEngine:
     async def run(self, tool, arguments, report):
         await report("starting")
         try:
-            await asyncio.sleep(float(arguments["query"]))
+            await asyncio.sleep(float(arguments["query"]))  # not every question is a number
         except asyncio.CancelledError:
             self.stopped.append(arguments["query"])
             raise
@@ -213,6 +216,17 @@ async def test_progress_is_only_sent_to_those_who_ask():
     assert wire.sent.index(notifications[0]) < [m.get("id") for m in wire.sent].index(1)
 
 
+async def test_every_call_gets_an_answer():
+    """Even if something fails that nobody thought of."""
+    wire = MemoryWire()
+    server = asyncio.create_task(session.work(wire, SlowEngine()))
+    wire.input.put(request("tools/call", {"name": SEARCH, "arguments": {"query": "never"}}))
+    await asyncio.sleep(0.3)
+    await finish(wire, server)
+    result = wire.sent[0]["result"]
+    assert result["isError"] is True and "bug here. ValueError" in result["content"][0]["text"]
+
+
 async def test_no_rest_while_there_is_work(monkeypatch):
     monkeypatch.setattr(session, "REST_AFTER", 0.05)
     wire, engine = MemoryWire(), SlowEngine()
@@ -260,6 +274,28 @@ async def test_a_rest_gives_back_the_memory_unnoticed(extra, expected):
         assert len((await client.list_tools()).tools) == 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a process cannot replace itself there")
+async def test_no_rest_while_the_code_is_broken(tmp_path):
+    """As when the server runs from a checkout that somebody is working on."""
+    package = shutil.copytree(Path(session.__file__).parent, tmp_path / "cocode_mcp")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    command = StdioServerParameters(command=sys.executable, args=[str(RESTLESS), "0.4"], env=env)
+    async with Client(command) as client:
+
+        async def call():
+            result = await client.call_tool(SEARCH, {"query": "anything"})
+            return int(result.content[0].text.split()[1])
+
+        assert await call() == 1
+        code = (package / "session.py").read_text()
+        (package / "session.py").write_text("this is not Python\n")
+        await asyncio.sleep(1.5)
+        assert await call() == 2  # still the same process
+        (package / "session.py").write_text(code)
+        await asyncio.sleep(1.5)
+        assert await call() == 1
+
+
 async def test_messages_in_pieces():
     """Pipes do not keep messages apart, and nothing else may get into them."""
     process = await asyncio.create_subprocess_exec(
@@ -285,5 +321,8 @@ async def test_messages_in_pieces():
     output, log = await asyncio.wait_for(process.communicate(), timeout=10)
     assert process.returncode == 0
     replies = [json.loads(line) for line in output.splitlines()]
-    assert {reply["id"] for reply in replies} >= {1, 4} and "noise" not in output.decode()
+    assert [reply["id"] for reply in replies] == [1, 2, 3, 4] or {2, 3} == {
+        reply["id"] for reply in replies[1:3]
+    }
+    assert len(replies) == 4 and "noise" not in output.decode()
     assert "noise" in log.decode()

@@ -196,6 +196,7 @@ class Wire:
         except OSError:  # started without stderr
             os.dup2(nothing, 1)
         os.close(nothing)
+        sys.stdout.reconfigure(line_buffering=True)  # the process may end without a last flush
 
     # Python's own readers and writers are not used, because they can crash the process if it ends
     # while a thread is waiting in one of them
@@ -227,13 +228,17 @@ class Wire:
         The client does not notice, because nothing it said before matters for what comes next.
         Returns only if that is not possible.
         """
-        if self._rest:
-            return
-        os.dup2(self._input, 0)
-        os.dup2(self._output, 1)
+        import subprocess
+
+        # The code may have changed since this process began, and may not even work right now
+        test = [sys.executable, "-P", "-c", "import cocode_mcp.session"]
         try:
+            if self._rest or subprocess.run(test, capture_output=True, timeout=30).returncode:
+                return
+            os.dup2(self._input, 0)
+            os.dup2(self._output, 1)
             os.execv(sys.executable, sys.orig_argv)
-        except OSError:  # such as after an update that moved everything
+        except (OSError, subprocess.SubprocessError):  # such as if cocode was removed
             self._hide()
 
 
@@ -258,6 +263,9 @@ def main() -> None:
                 wire.restart()
     except (KeyboardInterrupt, BrokenPipeError):
         pass
+    # CocoIndex's threads may still be at work. Python would wait 5 s for them, and before 3.13 it
+    # could crash
+    os._exit(0)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,7 @@ class FakeEmbedder:
         self.failure = None
         self.trouble = ""
         self.sent: list[str] = []
+        self.requests = 0
         self.break_on = ""  # text that brings the provider down
         self.refuse = ""  # text that it does not accept
         self.offline = False  # for questions
@@ -97,6 +98,7 @@ class FakeEmbedder:
         return [list(texts[i : i + 100]) for i in range(0, len(texts), 100)]
 
     async def documents(self, texts):
+        self.requests += 1
         await asyncio.sleep(self.delay)
         if self.break_on and any(self.break_on in text for text in texts):
             raise LastingError("the fake provider is down")
